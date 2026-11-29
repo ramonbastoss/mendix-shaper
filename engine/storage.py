@@ -638,3 +638,170 @@ def create_unit(mpr_path: str, document: dict, container_id: str,
         "bytes": len(blob),
         "contents_hash": new_hash,
     }
+
+
+def _container_chain(connection, unit_id: str):
+    """The ids between a unit and the root, nearest container first.
+
+    Reads the same two columns `Model._read_units` does, one row at a time:
+    a move needs one ancestry, not six thousand of them.
+    """
+    chain, seen, current = [], set(), _unit_key(unit_id)
+    while current:
+        if current in seen:
+            break
+        seen.add(current)
+        row = connection.execute(
+            "SELECT ContainerID FROM Unit WHERE UnitID = ?", (current,)
+        ).fetchone()
+        if row is None or row[0] is None:
+            break
+        chain.append(str(uuid.UUID(bytes_le=row[0])))
+        current = row[0]
+    return chain
+
+
+def move_unit(mpr_path: str, unit_id: str, container_id: str,
+              containment_name: str = "Documents") -> dict:
+    """Re-parent a unit: put it under a different folder or module.
+
+    The blob is not read and not written. Containment lives only in the `.mpr`
+    - a document does not record who holds it - so moving one is a change to
+    its row and to nothing else. That is also why `ContentsHash` is left alone:
+    the bytes it covers did not change, and recomputing it here would be a
+    write that looks like a content edit in every later diff.
+
+    🔑 **A move across modules is also a rename, and this function does not do
+    that half.** A document's qualified name is `<module>.<Name>`, and the
+    module comes from the containment chain, so re-parenting
+    `MyModule.MyPage` under a folder of `OtherModule` makes every
+    `MyModule.MyPage` elsewhere in the model dangle as `CE1613`. Callers that
+    cross a module boundary have to rewrite the references in the same batch;
+    `engine.rename` is where that belongs.
+
+    Refuses a container that is the unit itself or one of its own descendants.
+    A cycle in containment detaches the subtree from the root while leaving
+    every row in place, so the documents are listed and unreachable at once.
+    What that does to Studio Pro has **not** been measured - the guard is here
+    because the cost of finding out on a real app is a model that may not open,
+    and because `mx check` reads the tree it can reach and so would report
+    nothing either way.
+    """
+    assert_writable(mpr_path)
+
+    unit_key = _unit_key(unit_id)
+    container_key = _unit_key(container_id)
+    unit_id = str(uuid.UUID(bytes_le=unit_key))
+    container_id = str(uuid.UUID(bytes_le=container_key))
+
+    if unit_key == container_key:
+        raise RuntimeError(
+            f"Unit {unit_id} cannot contain itself. Nothing was written."
+        )
+
+    connection = sqlite3.connect(mpr_path)
+    try:
+        before = connection.execute(
+            "SELECT ContainerID, ContainmentName FROM Unit WHERE UnitID = ?",
+            (unit_key,),
+        ).fetchone()
+        if before is None:
+            raise RuntimeError(
+                f"Unit {unit_id} has no row in the .mpr, so there is no "
+                f"containment to change. Nothing was written."
+            )
+        if not connection.execute("SELECT 1 FROM Unit WHERE UnitID = ?",
+                                  (container_key,)).fetchone():
+            raise RuntimeError(
+                f"Container {container_id} has no row in the .mpr, so the unit "
+                f"would have nothing holding it and would not appear in Studio "
+                f"Pro. Nothing was written."
+            )
+        if unit_id in _container_chain(connection, container_id):
+            raise RuntimeError(
+                f"Container {container_id} sits inside {unit_id}, so this move "
+                f"would make a containment cycle and detach the whole subtree "
+                f"from the model. Nothing was written."
+            )
+
+        was_container = (str(uuid.UUID(bytes_le=before[0])) if before[0]
+                         else None)
+        if was_container == container_id and before[1] == containment_name:
+            return {"unit_id": unit_id, "moved": False,
+                    "container_id": container_id,
+                    "containment_name": containment_name}
+
+        cursor = connection.execute(
+            "UPDATE Unit SET ContainerID = ?, ContainmentName = ? "
+            "WHERE UnitID = ?",
+            (container_key, containment_name, unit_key),
+        )
+        if cursor.rowcount != 1:
+            connection.rollback()
+            raise RuntimeError(
+                f"Moving {unit_id} touched {cursor.rowcount} rows instead of "
+                f"one. Nothing was committed."
+            )
+        connection.commit()
+    finally:
+        connection.close()
+
+    return {
+        "unit_id": unit_id,
+        "moved": True,
+        "container_id": container_id,
+        "containment_name": containment_name,
+        "was_container_id": was_container,
+        "was_containment_name": before[1],
+    }
+
+
+def delete_unit(mpr_path: str, unit_id: str) -> dict:
+    """Remove a unit from the model: its row in the `.mpr` and its blob.
+
+    Refuses while anything is still contained by it. Deleting a container out
+    from under its contents leaves rows whose `ContainerID` names a unit that
+    is gone, and those rows are unreachable from the tree while still being
+    listed - the same shape of damage `move_unit` guards against with its cycle
+    check, arrived at from the other side, and equally unmeasured. Empty it
+    first, one move at a time, so that every document keeps a home.
+
+    The order is the reverse of `create_unit`, for the reason that one gives:
+    the row goes first, so an interrupted delete leaves a blob with no row,
+    which Mendix ignores and git shows as a stray file. Dropping the blob first
+    would leave a row pointing at a file that is not there, which stops the
+    model from loading.
+    """
+    assert_writable(mpr_path)
+
+    unit_key = _unit_key(unit_id)
+    unit_id = str(uuid.UUID(bytes_le=unit_key))
+    path = unit_path(mpr_path, unit_id)
+
+    connection = sqlite3.connect(mpr_path)
+    try:
+        if not connection.execute("SELECT 1 FROM Unit WHERE UnitID = ?",
+                                  (unit_key,)).fetchone():
+            raise RuntimeError(
+                f"Unit {unit_id} has no row in the .mpr. Nothing was written."
+            )
+        held = connection.execute(
+            "SELECT COUNT(*) FROM Unit WHERE ContainerID = ?", (unit_key,)
+        ).fetchone()[0]
+        if held:
+            raise RuntimeError(
+                f"Unit {unit_id} still contains {held} unit(s), which would be "
+                f"left with no container and vanish from the tree. Move them "
+                f"out first. Nothing was written."
+            )
+        connection.execute("DELETE FROM Unit WHERE UnitID = ?", (unit_key,))
+        connection.commit()
+    finally:
+        connection.close()
+
+    removed = os.path.exists(path)
+    if removed:
+        os.remove(path)
+
+    return {"unit_id": unit_id, "deleted": True,
+            "path": path, "blob_removed": removed}

@@ -50,6 +50,10 @@ So writing a unit is three steps: decode, edit the dictionary, encode; write
 the blob; update that row's `ContentsHash`. `engine/storage.py` is that, and
 nothing more.
 
+The row is also where a unit's *place* lives, since a blob does not record who
+holds it — so adding, moving and removing a document are row operations that
+leave the bytes alone. See [docs/moving-a-unit.md](docs/moving-a-unit.md).
+
 ## How the repository is laid out
 
 An MCP server is a contract between something that improvises and something
@@ -75,7 +79,7 @@ above it:
 
 | | |
 |---|---|
-| `engine/storage.py` | one unit's bytes: decode, encode, hash, the guards. No Mendix semantics. |
+| `engine/storage.py` | one unit's bytes and one unit's place: decode, encode, hash, containment, the guards. No Mendix semantics. |
 | `engine/documents.py` | one decoded unit as a tree: walk it, flatten it, rewrite its string leaves. No disk. |
 | `engine/model.py` | every unit at once: containment, which module a document lives in, and whether a qualified name points at anything. |
 | `engine/rename.py` | the first operation built on all three. |
