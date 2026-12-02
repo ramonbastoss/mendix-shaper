@@ -3,6 +3,12 @@
 # projects.json and fill it in.
 /projects.json
 
+# A backup of that file carries the same absolute paths under a different
+# name, so the line above stops covering it the moment anyone makes one. The
+# pattern is deliberately wider than `*.bak`: the names people actually invent
+# keep going after the extension - projects.json.bak-before-the-rename.
+*.bak*
+
 # Tool output: validation reports and the per-project baselines they are
 # compared against. Derived from a model on this machine, reproducible by
 # running tool_validate_model again.
