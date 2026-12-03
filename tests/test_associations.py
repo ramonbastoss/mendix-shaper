@@ -151,6 +151,65 @@ def retyped():
 case("guard catches Reference -> ReferenceSet with the GUID kept",
      retyped, True)
 
+# -- the far end of an association that stays inside the module ---------------
+#
+# The two buckets hold the far end under different keys, and the guard listed
+# only the cross-module one until 2026-12-03. Measured over the 691
+# associations of a real app: 466 local ones name it `ChildPointer`, an `$ID`,
+# and 225 cross-module ones name it `Child`, a qualified name. Repointing a
+# local association is the same relocation as moving its near end, and it was
+# passing the guard untouched.
+
+LOCAL_CHILD = uuid.uuid4().bytes_le
+LOCAL_ID = uuid.uuid4().bytes_le
+LOCAL_GUID = uuid.uuid4().bytes_le
+
+
+def local_model():
+    """A domain model whose association stays inside the module."""
+    document = copy.deepcopy(model())
+    document["CrossAssociations"] = [2]
+    document["Associations"] = [2, {
+        "$ID": LOCAL_ID,
+        "$Type": "DomainModels$Association",
+        "ChildConnection": "0;0",
+        "ChildPointer": LOCAL_CHILD,
+        "GUID": LOCAL_GUID,
+        "Name": "MyEntity_MyOtherEntity",
+        "Owner": "Default",
+        "ParentConnection": "0;0",
+        "ParentPointer": OLD_PARENT,
+        "StorageFormat": "Column",
+        "Type": "Reference",
+    }]
+    return document
+
+
+def repointed(**overrides):
+    after = copy.deepcopy(local_model())
+    assoc = associations.find(after, "MyEntity_MyOtherEntity")
+    assoc["ChildPointer"] = NEW_PARENT
+    assoc.update(overrides)
+    return after
+
+
+case("guard refuses a repointed ChildPointer that kept its GUID",
+     lambda: storage.assert_storage_identity(local_model(), repointed()), True)
+
+case("guard accepts the same repoint with a fresh GUID",
+     lambda: storage.assert_storage_identity(
+         local_model(), repointed(GUID=uuid.uuid4().bytes_le)), False)
+
+case("guard accepts an untouched local association",
+     lambda: storage.assert_storage_identity(local_model(),
+                                             copy.deepcopy(local_model())),
+     False)
+
+case("a repoint declared as a rename is refused - an $ID is not a name",
+     lambda: storage.assert_storage_identity(
+         local_model(), repointed(),
+         {"MyModule.MyTarget": "MyModule.MyRenamedTarget"}), True)
+
 # -- the guard, told the edit is a rename -------------------------------------
 #
 # `Child` is the far end by qualified name, so renaming that entity changes a

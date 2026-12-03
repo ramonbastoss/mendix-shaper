@@ -266,7 +266,18 @@ def assert_root_identity(unit_id: str, document: dict) -> None:
 # association is a column or a join table. A change to any of them relocates
 # the storage. `Name` is deliberately absent - renaming an association is an
 # update in the catalogue, not a relocation.
-ASSOCIATION_STORAGE_KEYS = ("ParentPointer", "Child", "StorageFormat", "Type")
+#
+# ⚠️ The far end is held under **two different keys**, and which one depends on
+# the bucket. Measured on 2026-12-03 over the 691 associations of a real app:
+# the 466 in `Associations` are `DomainModels$Association` and name the far end
+# as `ChildPointer`, 16 bytes, an `$ID` of the same unit; the 225 in
+# `CrossAssociations` are `DomainModels$CrossAssociation` and name it as
+# `Child`, a qualified-name string. No association carried both, and the local
+# ones also carry `ChildConnection`/`ParentConnection`, which the cross ones do
+# not. Listing only `Child` - as this did until that measurement - left the
+# far end of two thirds of the model's associations outside the guard.
+ASSOCIATION_STORAGE_KEYS = ("ParentPointer", "Child", "ChildPointer",
+                            "StorageFormat", "Type")
 
 # Where a domain model keeps its associations.
 ASSOCIATION_BUCKETS = ("Associations", "CrossAssociations")
@@ -276,8 +287,11 @@ ASSOCIATION_BUCKETS = ("Associations", "CrossAssociations")
 # that holds one. Everything else has to come through a rename identical -
 # including `Owner` and `GUID`, which are not in the set above because the
 # question there is "did the storage move", and the question here is "did
-# anything other than the name move".
-RENAME_FROZEN_KEYS = ("ParentPointer", "StorageFormat", "Type", "Owner", "GUID")
+# anything other than the name move", and including `ChildPointer`, which
+# holds the far end as an `$ID` and so is exactly the leaf a rename cannot
+# have a reason to touch.
+RENAME_FROZEN_KEYS = ("ParentPointer", "ChildPointer", "StorageFormat", "Type",
+                      "Owner", "GUID")
 
 
 def associations_by_id(document: dict) -> dict:
@@ -302,7 +316,10 @@ def _assert_renamed_only(before: dict, after: dict,
     near end by `$ID`, and that asymmetry is measured in
     `docs/moving-an-association-end.md`. So renaming an entity rewrites the
     `Child` of every association pointing at it, and the storage guard reads
-    that as a relocation and refuses the write.
+    that as a relocation and refuses the write. (Only a `CrossAssociation`
+    names its far end that way; one that stays inside the module holds it as
+    `ChildPointer`, an `$ID`, which no rename touches - so it is frozen here
+    rather than exempted.)
 
     🔴 The guard is right about what it measured and wrong about what it
     concluded, and the obvious repair is the actual defect: giving those
