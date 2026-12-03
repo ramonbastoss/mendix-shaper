@@ -139,7 +139,8 @@ def real_server():
     import server as shaper
 
     names = sorted(shaper.HARDENED)
-    assert names == ["tool_close_app", "tool_list_projects", "tool_open_app",
+    assert names == ["tool_close_app", "tool_edit_domainmodel",
+                     "tool_list_projects", "tool_open_app",
                      "tool_validate_model"], f"hardened {names}"
     for tool in shaper.mcp._tool_manager.list_tools():
         assert tool.parameters.get("additionalProperties") is False, \

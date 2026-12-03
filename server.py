@@ -2,6 +2,7 @@ from mcp.server.fastmcp import FastMCP
 
 from tools._utils import refuse_unknown_arguments
 from tools.close_app import close_app
+from tools.edit_domainmodel import edit_domainmodel
 from tools.list_projects import list_projects
 from tools.open_app import open_app
 from tools.validate_model import validate_model
@@ -110,6 +111,52 @@ def tool_validate_model(project: str = None, save_as_baseline: bool = False) -> 
     If 'project' is omitted, the configured default is used.
     """
     return validate_model(project, save_as_baseline)
+
+
+# --- writing to the model ---------------------------------------------------
+#
+# The first tool here that changes a model. It is scoped to one document, and
+# that is what makes it atomic: one domain model is one unit, so one call is
+# one `write_unit`, and there is no half-applied state to recover from.
+
+@mcp.tool()
+def tool_edit_domainmodel(module: str, operations: list,
+                          project: str = None, dry_run: bool = True,
+                          expect_state: dict = None) -> dict:
+    """
+    Apply a list of modelling operations to one module's domain model.
+    'operations' is a list of objects, each with an 'op' naming what it does,
+    applied in order to the one document. Two ops are built today:
+      {"op": "add_attribute", "entity": "MyEntity", "name": "MyAttribute",
+       "type": "String"|"Integer"|"Boolean"|"DateTime",
+       "length": 200, "default": "", "documentation": ""}
+      {"op": "move_association_end", "association": "MyEntity_MyOther",
+       "new_parent": "MyThirdEntity", "rights_from": "MyEntity_Sibling"}
+    add_attribute also writes one MemberAccess into every access rule on that
+    entity, with that rule's own default rights, because an attribute without
+    them is an app that fails its next consistency check with CE0066.
+    move_association_end reissues the association's GUID, because that GUID is
+    the primary key of its row in the database catalogue and keeping it makes
+    the database synchronisation fail on a duplicate key long after mx check
+    has passed. Name a sibling association in 'rights_from' to copy its rights
+    rule by rule; without it each rule's default is used and the reply says so.
+    It refuses an end that would leave the module: that is a CrossAssociation,
+    a second document, and outside what one call can write atomically.
+    DRY RUN BY DEFAULT. The first call writes nothing and returns 'changes' -
+    one readable line per edit, which is the only reviewable diff a binary unit
+    has - plus 'state'. To apply, call again with dry_run=false and pass that
+    'state' back as 'expect_state'; the write is refused if the unit changed in
+    between, which is what Studio Pro saving in the meantime looks like.
+    Before any of it, every qualified name the result mentions is resolved
+    against the model as it would be, and the write is refused if one of them
+    points at nothing - a reference that resolves to nothing is CE1613, and one
+    that resolves to the wrong thing is no error at all. A reference that was
+    already broken before the edit is not counted against it.
+    Close Studio Pro first (tool_close_app): it holds the model in memory and
+    overwrites what is written underneath it on the next save.
+    If 'project' is omitted, the configured default is used.
+    """
+    return edit_domainmodel(module, operations, project, dry_run, expect_state)
 
 
 # --- and then, over all of them ---------------------------------------------

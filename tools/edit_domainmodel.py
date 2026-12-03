@@ -1,0 +1,245 @@
+"""Apply a list of modelling intentions to one domain model.
+
+The shape of the editing surface, in one tool. Three things decide it, and
+each is a decision made somewhere else and honoured here.
+
+**One tool per document type, carrying ops.** `write_unit` is already the
+atomic quantum - one blob, one hash, one transaction - so a tool scoped to a
+single document performs exactly one write and is all-or-nothing by
+construction. There is no partial state to design around because there is no
+second file. The history this comes from is also the argument for ops rather
+than a tool per element: an entity has never been created on its own, it is
+always an entity plus attributes plus an association, which a per-element
+surface would turn into five calls and a half-edited document if the fourth
+is refused.
+
+**The argument is the sentence somebody said.** `{"op": "add_attribute",
+"entity": "MyEntity", ...}` is reviewable at a permission prompt;
+`{"path": "Entities[7].Attributes[2].Type.$Type"}` is the same write with the
+engine removed and nobody able to read what it does.
+
+**The dry run comes first, and it is structural.** An operation is a function
+from one decoded document to another; not calling `write_unit` *is* the
+rehearsal. What the flag adds is that the rehearsal happens by default and
+hands back a fingerprint of what it read, so the write that follows can
+refuse to land on a model that moved in between.
+"""
+
+from engine import associations, domain_model, storage, verify
+from engine.model import Model
+from tools._utils import require_mpr, resolve_project
+
+DOMAIN_MODEL_TYPE = "DomainModels$DomainModel"
+
+# Ops that exist, in the vocabulary of the model rather than of the file
+# format. The rest of the seven the surface is planned to carry are absent
+# because the rule is the same one that keeps this server small: no capture,
+# no op. They are listed so that asking for one gets an answer rather than
+# "unknown op".
+BUILT = ("add_attribute", "move_association_end")
+PLANNED = ("create_entity", "change_attribute", "add_association",
+           "replace_association_with_path", "set_access_rules")
+
+
+def _find_domain_model(model, module):
+    """`(unit_id, document)` for a module's domain model."""
+    for unit_id, document in model.documents(DOMAIN_MODEL_TYPE):
+        if model.module_of(unit_id) == module:
+            return unit_id, document
+    known = sorted(model.module_names)
+    raise ValueError(
+        f"No module named {module!r} in this app, or it has no domain model. "
+        f"The app has {len(known)} modules: {', '.join(known[:12])}"
+        f"{'...' if len(known) > 12 else ''}"
+    )
+
+
+def _op_add_attribute(document, module, op):
+    """`{entity, name, type, length?, default?, documentation?}`."""
+    _need(op, "entity", "name", "type")
+    type_doc = domain_model.attribute_type(op["type"], op.get("length"))
+    return domain_model.add_attribute(
+        document, module, op["entity"], op["name"], type_doc,
+        default=op.get("default", ""),
+        documentation=op.get("documentation", ""),
+    )
+
+
+def _op_move_association_end(document, module, op):
+    """`{association, new_parent, rights_from?}` - `new_parent` is a name."""
+    association, new_parent = _need(op, "association", "new_parent")
+    entity = domain_model.find_entity(document, new_parent)
+    if entity is None:
+        raise ValueError(
+            f"No entity named {new_parent!r} in this domain model, so an "
+            f"association cannot hang off it. An association whose ends are "
+            f"in two modules is a CrossAssociation, which lives in a second "
+            f"document and is outside what one call can write atomically. "
+            f"This domain model holds: "
+            f"{', '.join(domain_model.entity_names(document))}"
+        )
+    return associations.move_end(
+        document, association, entity["$ID"], module,
+        rights_from=op.get("rights_from"),
+    )
+
+
+HANDLERS = {
+    "add_attribute": _op_add_attribute,
+    "move_association_end": _op_move_association_end,
+}
+
+
+def _need(op, *keys):
+    """Refuse once, naming every argument that is missing.
+
+    All of them rather than the first, because a caller that fixes one and
+    calls again to be told about the next is a caller discovering the
+    operation's shape one refusal at a time.
+    """
+    missing = [key for key in keys if op.get(key) in (None, "")]
+    if missing:
+        raise ValueError(
+            f"Operation {op.get('op')!r} needs "
+            f"{', '.join(repr(key) for key in missing)}, and "
+            f"{'they were' if len(missing) > 1 else 'it was'} not given. It "
+            f"was called with: {sorted(k for k in op if k != 'op')}"
+        )
+    return [op[key] for key in keys]
+
+
+def _apply(document, module, operations):
+    """Every op in order, as a function from one document to the next."""
+    changes = []
+    for position, op in enumerate(operations):
+        if not isinstance(op, dict):
+            raise ValueError(
+                f"Operation {position + 1} is a {type(op).__name__}, and an "
+                f"operation is an object with an 'op' key."
+            )
+        name = op.get("op")
+        if name in PLANNED:
+            raise ValueError(
+                f"Operation {name!r} is not built yet. It is part of this "
+                f"tool's intended surface and is waiting on a measurement of "
+                f"what Studio Pro writes for it - this server only builds "
+                f"shapes it has read back from the IDE. Built today: "
+                f"{', '.join(BUILT)}"
+            )
+        if name not in HANDLERS:
+            raise ValueError(
+                f"No operation named {name!r}. This tool knows: "
+                f"{', '.join(BUILT)}"
+            )
+        document, lines = HANDLERS[name](document, module, op)
+        changes.extend(f"{position + 1}. {line}" for line in lines)
+    return document, changes
+
+
+def edit_domainmodel(module: str, operations: list, project: str = None,
+                     dry_run: bool = True, expect_state: dict = None) -> dict:
+    """Rehearse or apply a list of ops against one module's domain model."""
+    try:
+        key, proj = resolve_project(project)
+        mpr = require_mpr(proj, key)
+    except (ValueError, FileNotFoundError) as e:
+        return {"success": False, "error": str(e)}
+    return apply_operations(mpr, module, operations, dry_run, expect_state,
+                            project=key)
+
+
+def apply_operations(mpr: str, module: str, operations: list,
+                     dry_run: bool = True, expect_state: dict = None,
+                     project: str = None) -> dict:
+    """The tool, against one `.mpr`, with the configuration already resolved.
+
+    Separated from the adapter above so that it can be exercised against a
+    throwaway app in a temp directory - which is the only way to test the
+    write half without an app, and therefore the only way it gets tested at
+    all on a machine that has none.
+    """
+    key = project
+    if not operations:
+        return {"success": False, "error": "No operations given."}
+
+    try:
+        model = Model.load(mpr)
+        unit_id, _ = _find_domain_model(model, module)
+        before, fingerprint = storage.read_unit(mpr, unit_id)
+        after, changes = _apply(before, module, operations)
+    except Exception as e:                           # noqa: BLE001 - reported
+        return {"success": False, "project": key, "error": str(e)}
+
+    state = {unit_id: fingerprint}
+    problems = verify.check(
+        model, [verify.Write(module, after, before=before)])
+
+    if problems:
+        return {
+            "success": False,
+            "project": key,
+            "module": module,
+            "unit_id": unit_id,
+            "applied": False,
+            "changes": changes,
+            "problems": problems,
+            "error": (
+                f"{len(problems)} problem(s) with what these operations "
+                f"produce, so nothing was written. Each one is a name that "
+                f"would resolve to nothing or a document that would not "
+                f"survive the encoder - both are damage that surfaces far "
+                f"from here."
+            ),
+        }
+
+    if dry_run:
+        return {
+            "success": True,
+            "project": key,
+            "module": module,
+            "unit_id": unit_id,
+            "applied": False,
+            "changes": changes,
+            "problems": [],
+            "state": state,
+            "next": (
+                "Nothing was written. Read the changes above, then call again "
+                "with dry_run=false and state passed back as expect_state, "
+                "which refuses the write if this unit moved in the meantime."
+            ),
+        }
+
+    if not expect_state:
+        return {
+            "success": False,
+            "project": key,
+            "error": (
+                "Writing needs expect_state, which comes from the dry run's "
+                "'state'. It is what ties the write to the plan that was "
+                "reviewed: without it this would apply a plan computed from "
+                "some state of the model to whatever state it is in now. Call "
+                "with dry_run=true first and pass its 'state' back."
+            ),
+        }
+
+    try:
+        storage.assert_unchanged(mpr, expect_state)
+        written = storage.write_unit(mpr, unit_id, after)
+    except Exception as e:                           # noqa: BLE001 - reported
+        return {"success": False, "project": key, "module": module,
+                "unit_id": unit_id, "applied": False, "changes": changes,
+                "error": str(e)}
+
+    return {
+        "success": True,
+        "project": key,
+        "module": module,
+        "applied": written["changed"],
+        "changes": changes,
+        **written,
+        "next": (
+            "Run tool_validate_model to see what the model makes of it. "
+            "Undoing this is `git checkout` on mprcontents/ and the .mpr, "
+            "which this server does not run for you."
+        ),
+    }
