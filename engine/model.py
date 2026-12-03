@@ -39,6 +39,12 @@ MODULE_TYPE = "Projects$ModuleImpl"
 # of them belonging to marketplace modules that ship their own translations,
 # so counting the most frequent code would have answered this wrong.
 SETTINGS_TYPE = "Settings$ProjectSettings"
+DOMAIN_MODEL_TYPE = "DomainModels$DomainModel"
+
+# The members every entity carries from the platform's own base entity. They
+# are not in anybody's `Attributes`, so a check that reads only that list
+# calls a reference to one of them dead.
+SYSTEM_MEMBERS = ("createdDate", "changedDate", "owner", "changedBy")
 
 # Keys whose value is a qualified name, and what kind of thing it names.
 # `member` is `Module.Entity.Member` and resolves differently - see `resolve`.
@@ -190,9 +196,11 @@ class Model:
         self.mpr_path = os.path.abspath(mpr_path)
         self.units = {}       # unit id -> decoded document
         self._parent = {}     # unit id -> container unit id (None at the root)
+        self._children = {}   # unit id -> the units it contains, directly
         self._module = {}     # unit id -> module name, memoised
         self.names = {}       # kind -> set of qualified names
         self.module_names = set()   # every module this app declares
+        self._entities = None       # qualified name -> entity, built on demand
 
     # ------------------------------------------------------------- reading --
 
@@ -208,16 +216,33 @@ class Model:
         # record who contains it, so the tree can only be read from here.
         connection = sqlite3.connect(f"file:{self.mpr_path}?mode=ro", uri=True)
         try:
+            # `.fetchall()` before the loop below, deliberately. Iterating the
+            # cursor keeps a read transaction open for as long as the loop
+            # runs, and a write that starts in the meantime fails with
+            # `database is locked` **after** its blob is already on disk -
+            # leaving new content under the old hash, which Mendix loads
+            # without complaint. That cost a unit on 2026-11-29.
             rows = connection.execute(
                 "SELECT UnitID, ContainerID FROM Unit"
             ).fetchall()
+        except sqlite3.OperationalError as error:
+            raise RuntimeError(
+                f"Cannot read {os.path.basename(self.mpr_path)}: {error}. "
+                f"Opening it read-only is not enough when another process "
+                f"holds it - Studio Pro with the app open, an `mx` command "
+                f"running, or another write on this same model. Wait for "
+                f"that one to finish rather than retrying in a loop."
+            ) from error
         finally:
             connection.close()
 
         for unit_id, container_id in rows:
             uid = str(uuid.UUID(bytes_le=unit_id))
-            self._parent[uid] = (str(uuid.UUID(bytes_le=container_id))
-                                 if container_id else None)
+            container = (str(uuid.UUID(bytes_le=container_id))
+                         if container_id else None)
+            self._parent[uid] = container
+            if container:
+                self._children.setdefault(container, []).append(uid)
             path = storage.unit_path(self.mpr_path, uid)
             if os.path.exists(path):
                 self.units[uid] = storage.decode(storage.read_blob(path))
@@ -249,6 +274,86 @@ class Model:
         self._module[unit_id] = None
         return None
 
+    def entity_index(self):
+        """`{qualified name: (entity, module, unit id)}` for every entity."""
+        if self._entities is None:
+            found = {}
+            for unit_id, document in self.documents(DOMAIN_MODEL_TYPE):
+                module = self.module_of(unit_id)
+                if not module:
+                    continue
+                for entity in objects(document.get("Entities", [])):
+                    found[f"{module}.{entity.get('Name')}"] = (
+                        entity, module, unit_id)
+            self._entities = found
+        return self._entities
+
+    def specialisations_of(self, qualified):
+        """Every entity that inherits from this one, however far down.
+
+        Needed because **a specialisation's access rules carry an entry for
+        every member of every ancestor**, naming it by the ancestor's own
+        qualified name. Measured over a real app: 276 of 276 rules on a
+        specialisation carry every inherited attribute and 1,167 of 1,167
+        carry every inherited association, with no exceptions in either
+        direction. So adding a member to an entity is an edit to every
+        descendant's rules as well - and a descendant in another module is a
+        different unit.
+
+        The shape of that problem, in the same app: 32 of 622 entities are a
+        generalisation of anything at all, and 14 of those have a child
+        outside their own module.
+        """
+        index = self.entity_index()
+        found = []
+        frontier = [qualified]
+        while frontier:
+            parent = frontier.pop()
+            for name, (entity, _, _) in index.items():
+                if name in found or name == qualified:
+                    continue
+                generalization = (entity.get("MaybeGeneralization") or {}
+                                  ).get("Generalization")
+                if generalization == parent:
+                    found.append(name)
+                    frontier.append(name)
+        return found
+
+    def has_attribute(self, qualified):
+        """Whether `Module.Entity.Attribute` really is an attribute of it.
+
+        Stricter than `resolve(..., "member")`, which answers on the entity
+        alone. That leniency is right for a reference found **inside a unit**,
+        where a member inherited from the platform's own base entity is not
+        listed in `Attributes` and checking it would reject a live reference.
+        It is wrong for a binding somebody **wrote down**, where the whole
+        point is to catch the attribute that does not exist.
+
+        So this walks the inheritance chain, which is where an inherited
+        attribute actually is, and lets through only the four members every
+        entity carries from `System.$Entity`.
+        """
+        if "." not in qualified:
+            return False
+        owner, member = qualified.rsplit(".", 1)
+        index = self.entity_index()
+        if owner not in index:
+            return False
+        if member in SYSTEM_MEMBERS:
+            return True
+        seen = set()
+        while owner in index and owner not in seen:
+            seen.add(owner)
+            entity = index[owner][0]
+            for attribute in objects(entity.get("Attributes", [])):
+                if attribute.get("Name") == member:
+                    return True
+            owner = (entity.get("MaybeGeneralization") or {}
+                     ).get("Generalization")
+            if not owner:
+                break
+        return False
+
     def default_language(self):
         """The language this app is written in, as `en_US`, or `None`.
 
@@ -263,6 +368,53 @@ class Model:
             if code:
                 return code
         return None
+
+    def children(self, unit_id):
+        """The units this one contains, directly."""
+        return list(self._children.get(unit_id, ()))
+
+    def module_id(self, module):
+        """The unit id of a module, by name."""
+        for unit_id, _ in self.documents(MODULE_TYPE):
+            if self.name_of(unit_id) == module:
+                return unit_id
+        return None
+
+    def container_id(self, module, folder_path=None):
+        """Where a new document would go: a module, or a folder inside it.
+
+        `folder_path` is as a person says it - `"MyFeature"`, or
+        `"MyFeature/Inner"` for one nested in another. Raises naming what it
+        found rather than returning `None`, because the two failures a caller
+        has to tell apart are "no such module" and "no such folder in it".
+        """
+        unit_id = self.module_id(module)
+        if unit_id is None:
+            raise ValueError(
+                f"No module named {module!r} in this app. It has: "
+                f"{', '.join(sorted(self.module_names))}"
+            )
+        if not folder_path:
+            return unit_id
+        for step in str(folder_path).replace("\\", "/").split("/"):
+            if not step:
+                continue
+            found = None
+            for child in self.children(unit_id):
+                if (self.type_of(child) == FOLDER_TYPE
+                        and self.name_of(child) == step):
+                    found = child
+                    break
+            if found is None:
+                siblings = [self.name_of(c) for c in self.children(unit_id)
+                            if self.type_of(c) == FOLDER_TYPE]
+                raise ValueError(
+                    f"No folder named {step!r} under {module}"
+                    f"{'/' + folder_path if folder_path != step else ''}. "
+                    f"Folders there: {', '.join(sorted(siblings)) or '<none>'}"
+                )
+            unit_id = found
+        return unit_id
 
     def documents(self, unit_type=None):
         """Yield `(unit_id, document)`, optionally filtered by `$Type`."""

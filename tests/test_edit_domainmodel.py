@@ -73,6 +73,10 @@ def fresh_app():
                       access_rules=[rule("ReadWrite")])
     third = dm.entity("MyThirdEntity", [], x=400, y=400,
                       access_rules=[rule("ReadOnly")])
+    # An entity whose only distinguishing feature is that something in
+    # another module inherits from it.
+    inherited = dm.entity("MyInheritedEntity", [], x=700, y=100,
+                          access_rules=[rule("ReadWrite")])
     link = dm.association("MyEntity_MyOtherEntity", parent["$ID"],
                           child["$ID"])
     parent["AccessRules"][1]["MemberAccesses"].append(
@@ -81,7 +85,19 @@ def fresh_app():
     domain = doc("DomainModels$DomainModel",
                  Associations=lst(M_DOMAIN, [link]),
                  CrossAssociations=lst(M_DOMAIN),
-                 Entities=lst(M_DOMAIN, [parent, child, third]))
+                 Entities=lst(M_DOMAIN, [parent, child, third, inherited]))
+
+    other_module = doc("Projects$ModuleImpl", Name="OtherModule")
+    foreign_heir = dm.entity("ForeignHeir", [], x=0, y=0,
+                             access_rules=[rule("ReadWrite")])
+    foreign_heir["MaybeGeneralization"] = {
+        "$ID": new_id(), "$Type": "DomainModels$Generalization",
+        "Generalization": "MyModule.MyInheritedEntity",
+    }
+    other_domain = doc("DomainModels$DomainModel",
+                       Associations=lst(M_DOMAIN),
+                       CrossAssociations=lst(M_DOMAIN),
+                       Entities=lst(M_DOMAIN, [foreign_heir]))
 
     MODULE_ID = str(uuid.UUID(bytes_le=module["$ID"]))
     DOMAIN_ID = str(uuid.UUID(bytes_le=domain["$ID"]))
@@ -94,7 +110,9 @@ def fresh_app():
             "ContentsConflicts TEXT, PRIMARY KEY(UnitID))")
         for document, container, containment in (
                 (module, None, ""),
-                (domain, module["$ID"], "DomainModel")):
+                (domain, module["$ID"], "DomainModel"),
+                (other_module, None, ""),
+                (other_domain, other_module["$ID"], "DomainModel")):
             blob = storage.encode(document)
             path = storage.unit_path(
                 MPR, str(uuid.UUID(bytes_le=document["$ID"])))
@@ -266,6 +284,54 @@ def refuses_an_end_outside_this_model():
 
 case("an end in another module is refused, naming what that would be",
      refuses_an_end_outside_this_model)
+
+
+# -- an heir in another module -------------------------------------------------
+#
+# The refusal the first real run bought. An inherited member appears in the
+# specialisation's access rules too, so adding one to a generalisation is an
+# edit to every descendant - and a descendant in another module is a second
+# unit, which one call cannot write atomically. Doing only this module's half
+# leaves the app answering CE0066 and the tool reporting success.
+
+def refuses_a_generalisation_with_an_heir_elsewhere():
+    fresh_app()
+    before = storage.read_blob(storage.unit_path(MPR, DOMAIN_ID))
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "add_attribute", "entity": "MyInheritedEntity",
+         "name": "MyAttribute", "type": "String"}])
+    assert result["success"] is False, result
+    assert "OtherModule.ForeignHeir" in result["error"], result
+    assert "CE0066" in result["error"], result
+    assert storage.read_blob(storage.unit_path(MPR, DOMAIN_ID)) == before
+
+
+case("an attribute on an entity with an heir in another module is refused",
+     refuses_a_generalisation_with_an_heir_elsewhere)
+
+
+def an_entity_with_no_heirs_is_unaffected():
+    fresh_app()
+    result = add_one()
+    assert result["success"] is True, result
+
+
+case("and the refusal does not spread to entities that have none",
+     an_entity_with_no_heirs_is_unaffected)
+
+
+def refuses_moving_an_end_onto_one():
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "move_association_end",
+         "association": "MyEntity_MyOtherEntity",
+         "new_parent": "MyInheritedEntity"}])
+    assert result["success"] is False, result
+    assert "OtherModule.ForeignHeir" in result["error"], result
+
+
+case("moving an association onto such an entity is refused too",
+     refuses_moving_an_end_onto_one)
 
 
 # -- ops in one call ------------------------------------------------------------

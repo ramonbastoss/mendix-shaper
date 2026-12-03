@@ -54,9 +54,34 @@ def _find_domain_model(model, module):
     )
 
 
-def _op_add_attribute(document, module, op):
+def _entity_by_id(document, entity_id):
+    for name in domain_model.entity_names(document):
+        entity = domain_model.find_entity(document, name)
+        if entity is not None and entity.get("$ID") == entity_id:
+            return entity
+    return None
+
+
+def _refuse_heirs_elsewhere(model, module, entity_name, what):
+    outside = _heirs_elsewhere(model, module, entity_name)
+    if outside:
+        raise ValueError(
+            f"{entity_name} is a generalisation of "
+            f"{', '.join(sorted(outside))}, which "
+            f"{'live' if len(outside) > 1 else 'lives'} outside {module}. "
+            f"{what} means an entry in every access rule of every entity that "
+            f"inherits it, and those are other documents - which one call "
+            f"cannot write atomically. Doing only this module's half leaves "
+            f"the app answering CE0066 and this tool reporting success. "
+            f"Make this change in Studio Pro, or ask for a version of this "
+            f"tool that spans units and says so."
+        )
+
+
+def _op_add_attribute(document, module, op, model):
     """`{entity, name, type, length?, default?, documentation?}`."""
     _need(op, "entity", "name", "type")
+    _refuse_heirs_elsewhere(model, module, op["entity"], "Adding an attribute")
     type_doc = domain_model.attribute_type(op["type"], op.get("length"))
     return domain_model.add_attribute(
         document, module, op["entity"], op["name"], type_doc,
@@ -65,9 +90,22 @@ def _op_add_attribute(document, module, op):
     )
 
 
-def _op_move_association_end(document, module, op):
+def _op_move_association_end(document, module, op, model):
     """`{association, new_parent, rights_from?}` - `new_parent` is a name."""
     association, new_parent = _need(op, "association", "new_parent")
+
+    # Both ends of the move touch access rules: the old owner's descendants
+    # lose an entry and the new owner's gain one, so either side having an
+    # heir in another module puts the edit outside one unit.
+    current = associations.find(document, association)
+    if current is not None:
+        old = _entity_by_id(document, current.get("ParentPointer"))
+        if old is not None:
+            _refuse_heirs_elsewhere(model, module, old["Name"],
+                                    "Moving an association's end")
+    _refuse_heirs_elsewhere(model, module, new_parent,
+                            "Moving an association's end")
+
     entity = domain_model.find_entity(document, new_parent)
     if entity is None:
         raise ValueError(
@@ -90,6 +128,25 @@ HANDLERS = {
 }
 
 
+def _heirs_elsewhere(model, module, entity_name):
+    """Entities outside this module that inherit from this one.
+
+    Every one of them has an access rule that will need an entry for the
+    member being added, and every one of them is a different unit - which is
+    outside what one call can write atomically. So this is a refusal rather
+    than a best effort: the alternative is an app that answers `CE0066` and a
+    tool that reported success.
+
+    This is the finding the first real run produced. The write passed every
+    guard this engine had and `mx check` answered `CE0066` anyway, because the
+    entity had three specialisations. Those were in the same module and are
+    handled; the ones that are not cannot be.
+    """
+    qualified = f"{module}.{entity_name}"
+    return [name for name in model.specialisations_of(qualified)
+            if name.split(".")[0] != module]
+
+
 def _need(op, *keys):
     """Refuse once, naming every argument that is missing.
 
@@ -108,7 +165,7 @@ def _need(op, *keys):
     return [op[key] for key in keys]
 
 
-def _apply(document, module, operations):
+def _apply(document, module, operations, model):
     """Every op in order, as a function from one document to the next."""
     changes = []
     for position, op in enumerate(operations):
@@ -131,7 +188,7 @@ def _apply(document, module, operations):
                 f"No operation named {name!r}. This tool knows: "
                 f"{', '.join(BUILT)}"
             )
-        document, lines = HANDLERS[name](document, module, op)
+        document, lines = HANDLERS[name](document, module, op, model)
         changes.extend(f"{position + 1}. {line}" for line in lines)
     return document, changes
 
@@ -166,7 +223,7 @@ def apply_operations(mpr: str, module: str, operations: list,
         model = Model.load(mpr)
         unit_id, _ = _find_domain_model(model, module)
         before, fingerprint = storage.read_unit(mpr, unit_id)
-        after, changes = _apply(before, module, operations)
+        after, changes = _apply(before, module, operations, model)
     except Exception as e:                           # noqa: BLE001 - reported
         return {"success": False, "project": key, "error": str(e)}
 

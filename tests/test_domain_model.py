@@ -158,6 +158,92 @@ case("an entity that is not in this domain model is refused",
                               dm.a_string()), True)
 
 
+# -- what inherits it ---------------------------------------------------------
+#
+# The case the first real run found. A write that satisfied every guard in
+# this engine produced CE0066 on a real app, because the entity had three
+# specialisations and their access rules were left alone. Measured afterwards
+# over that app: 276 of 276 rules on a specialisation carry an entry for every
+# attribute of every ancestor, and 1,167 of 1,167 carry every inherited
+# association. No exceptions either way.
+
+def with_an_heir(depth=1):
+    """The model, plus a chain of entities specialising MyEntity."""
+    document = model()
+    parent = "MyModule.MyEntity"
+    for step in range(depth):
+        heir = dm.entity(f"Heir{step}", [], x=400, y=100 + 200 * step,
+                         access_rules=[rule("ReadWrite"), rule(None)])
+        heir["MaybeGeneralization"] = {
+            "$ID": new_id(), "$Type": "DomainModels$Generalization",
+            "Generalization": parent,
+        }
+        document["Entities"].append(heir)
+        parent = f"MyModule.Heir{step}"
+    return document
+
+
+def reaches_the_specialisation():
+    after, changes = dm.add_attribute(with_an_heir(), "MyModule", "MyEntity",
+                                      "MyAttribute", dm.a_integer())
+    granted = accesses(after, "Heir0")
+    assert len(granted) == 2, f"expected one per rule of the heir, got {granted}"
+    assert all(a["Attribute"] == "MyModule.MyEntity.MyAttribute"
+               for a in granted), (
+        "an inherited entry names the entity that declares the attribute, "
+        "not the one that inherits it")
+    assert any("inherits it" in line for line in changes), changes
+
+
+case("an attribute reaches the access rules of what inherits it",
+     reaches_the_specialisation)
+
+
+def reaches_all_the_way_down():
+    after, _ = dm.add_attribute(with_an_heir(depth=3), "MyModule", "MyEntity",
+                                "MyAttribute", dm.a_integer())
+    for step in range(3):
+        granted = accesses(after, f"Heir{step}")
+        assert len(granted) == 2, (f"Heir{step} got {len(granted)}")
+
+
+case("and down a chain of them, not only the first", reaches_all_the_way_down)
+
+
+def the_heir_keeps_its_own_rights():
+    after, _ = dm.add_attribute(with_an_heir(), "MyModule", "MyEntity",
+                                "MyAttribute", dm.a_integer())
+    rights = [a["AccessRights"] for a in accesses(after, "Heir0")]
+    assert rights == ["ReadWrite", "None"], (
+        f"the heir's rights should come from its own rules: {rights}")
+
+
+case("the inherited entry takes the heir's own default, not the parent's",
+     the_heir_keeps_its_own_rights)
+
+
+def the_other_way_round_is_not_propagation():
+    after, _ = dm.add_attribute(with_an_heir(), "MyModule", "Heir0",
+                                "MyAttribute", dm.a_integer())
+    granted = [a for a in accesses(after, "MyEntity")
+               if a.get("Attribute") == "MyModule.Heir0.MyAttribute"]
+    assert not granted, "a generalisation does not inherit from its heir"
+
+
+case("adding to the heir leaves the generalisation alone",
+     the_other_way_round_is_not_propagation)
+
+
+def descendants_are_found_transitively():
+    found = dm.descendants(with_an_heir(depth=2), "MyModule", "MyEntity")
+    assert sorted(e["Name"] for e in found) == ["Heir0", "Heir1"], found
+    assert dm.descendants(model(), "MyModule", "MyEntity") == []
+
+
+case("descendants are the whole chain, and empty when there is none",
+     descendants_are_found_transitively)
+
+
 # -- attribute types ----------------------------------------------------------
 
 def string_takes_a_length():
@@ -192,7 +278,7 @@ def adds_an_association():
     entities = objects(document["Entities"])
     link = dm.association("MyEntity_MyOtherEntity", entities[0]["$ID"],
                           entities[1]["$ID"])
-    after, _ = dm.add_association(document, link)
+    after, _ = dm.add_association(document, link, "MyModule")
     assert len(objects(after["Associations"])) == 1
     # whatever it produces has to satisfy the storage guard
     storage.assert_storage_identity(document, after)
@@ -202,11 +288,30 @@ case("an association between two entities of this model is appended",
      adds_an_association)
 
 
+def an_association_is_a_member_too():
+    document = with_an_heir()
+    entities = objects(document["Entities"])
+    link = dm.association("MyEntity_MyOtherEntity", entities[0]["$ID"],
+                          entities[1]["$ID"])
+    after, _ = dm.add_association(document, link, "MyModule")
+    on_owner = [a for a in accesses(after, "MyEntity")
+                if a.get("Association") == "MyModule.MyEntity_MyOtherEntity"]
+    on_heir = [a for a in accesses(after, "Heir0")
+               if a.get("Association") == "MyModule.MyEntity_MyOtherEntity"]
+    assert len(on_owner) == 2, on_owner
+    assert len(on_heir) == 2, "the heir inherits the association too"
+    assert all(a.get("Attribute") == "" for a in on_owner + on_heir)
+
+
+case("a new association reaches the owner's rules and its heirs'",
+     an_association_is_a_member_too)
+
+
 def dangling_end():
     document = model()
     entities = objects(document["Entities"])
     link = dm.association("MyEntity_Elsewhere", entities[0]["$ID"], new_id())
-    dm.add_association(document, link)
+    dm.add_association(document, link, "MyModule")
 
 
 case("an end that is not an entity of this model is refused - that is a "

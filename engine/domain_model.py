@@ -219,6 +219,42 @@ def entity_names(document):
     return [e.get("Name") for e in objects(document.get("Entities", []))]
 
 
+def generalization_of(entity):
+    """The qualified name of the entity this one specialises, or `None`."""
+    return (entity.get("MaybeGeneralization") or {}).get("Generalization")
+
+
+def descendants(document, module, entity_name):
+    """Entities **in this domain model** that inherit from `entity_name`.
+
+    🔑 A specialisation's access rules carry one entry per member of every
+    ancestor, named by the ancestor that declares it. So adding a member to
+    an entity is an edit to every descendant's rules too, and skipping them
+    is `CE0066` - which is how this was found: a real write to an entity with
+    three specialisations passed every check this engine had and failed the
+    one Mendix runs.
+
+    Only the ones in this document. A descendant in another module lives in
+    another unit, which is outside what one write can do atomically, and the
+    caller has to refuse rather than do half of it. Measured: 201 of 241
+    specialisations in a real app have their parent in another module, so
+    that is the common case and not the corner.
+    """
+    qualified = f"{module}.{entity_name}"
+    index = {f"{module}.{e.get('Name')}": e
+             for e in objects(document.get("Entities", []))}
+    found, frontier = [], [qualified]
+    while frontier:
+        parent = frontier.pop()
+        for name, entity in index.items():
+            if name in found or name == qualified:
+                continue
+            if generalization_of(entity) == parent:
+                found.append(name)
+                frontier.append(name)
+    return [index[name] for name in found]
+
+
 def next_free_location(document, x=None, gap=40):
     """A spot below everything already drawn, on the grid.
 
@@ -264,6 +300,14 @@ def add_attribute(document, module, entity_name, name, type_doc, default="",
     naming the *module* and neither the entity nor the attribute. New elements
     go at the end of both lists, which is where Studio Pro puts them.
 
+    🔑 **And the rules of every entity that inherits from this one.** An
+    inherited member appears in the specialisation's rules too, named by the
+    entity that declares it. This was found the expensive way: a write that
+    satisfied every guard here produced `CE0066` on a real app, because the
+    entity had three specialisations nobody had thought about. Descendants in
+    **another module** are another unit and cannot be reached from here - the
+    caller has to refuse rather than do half of it.
+
     The rights come from each rule's own `DefaultMemberAccessRights`, which is
     what Studio Pro uses. That is a decision this cannot make better: a rule
     whose default is `None` gives the attribute to nobody, and that is the
@@ -292,19 +336,29 @@ def add_attribute(document, module, entity_name, name, type_doc, default="",
                    f"({type_doc.get('$Type', '?').split('$')[-1]})")
 
     qualified = f"{module}.{entity_name}.{name}"
+    changes.extend(_grant(target, entity_name, attribute_name=qualified))
+    for heir in descendants(document, module, entity_name):
+        changes.extend(_grant(heir, heir.get("Name"),
+                              attribute_name=qualified, inherited=True))
+    return document, changes
+
+
+def _grant(entity, label, attribute_name="", association_name="",
+           inherited=False):
+    """One `MemberAccess` in each of an entity's rules, and a line saying so."""
     granted = []
-    for rule in objects(target.get("AccessRules", [])):
+    for rule in objects(entity.get("AccessRules", [])):
         rights = rule.get("DefaultMemberAccessRights") or "None"
         accesses = rule.setdefault("MemberAccesses", lst(M_DOMAIN))
-        accesses.append(member_access(rights, attribute_name=qualified))
+        accesses.append(member_access(rights, attribute_name=attribute_name,
+                                      association_name=association_name))
         granted.append(rights)
-    changes.append(
-        f"MemberAccess: {len(granted)} added to {entity_name}"
-        + (f" (from each rule's DefaultMemberAccessRights): "
-           f"{', '.join(granted)}" if granted
-           else " - the entity has no access rules")
-    )
-    return document, changes
+    if not granted:
+        return [f"MemberAccess: none added to {label} - it has no access rules"]
+    return [f"MemberAccess: {len(granted)} added to {label}"
+            f"{' (which inherits it)' if inherited else ''}"
+            f" (from each rule's DefaultMemberAccessRights): "
+            f"{', '.join(granted)}"]
 
 
 def add_entity(document, new_entity):
@@ -324,7 +378,7 @@ def add_entity(document, new_entity):
     return document, [f"Entity: {name} added at {new_entity.get('Location')}"]
 
 
-def add_association(document, new_association):
+def add_association(document, new_association, module):
     """Append an association to a domain model's own `Associations`.
 
     Returns `(new_document, changes)`. Both ends have to be entities of *this*
@@ -332,6 +386,12 @@ def add_association(document, new_association):
     `CrossAssociation`, stored differently and in the other module's unit, and
     that is a second document - outside the one-unit scope that makes a write
     atomic for free.
+
+    An association is a **member of the entity that holds it** - the
+    `ParentPointer` end, the one that gets the column - so it needs an entry
+    in that entity's access rules, and in the rules of everything that
+    inherits from it, exactly as an attribute does. Same measurement, same
+    `CE0066` if it is skipped.
     """
     document = copy.deepcopy(document)
     name = new_association.get("Name")
@@ -353,4 +413,15 @@ def add_association(document, new_association):
             )
 
     document.setdefault("Associations", lst(M_DOMAIN)).append(new_association)
-    return document, [f"Association: {name} added"]
+    changes = [f"Association: {name} added"]
+
+    owner = next((e for e in objects(document.get("Entities", []))
+                  if e.get("$ID") == new_association.get("ParentPointer")),
+                 None)
+    qualified = f"{module}.{name}"
+    changes.extend(_grant(owner, owner.get("Name"),
+                          association_name=qualified))
+    for heir in descendants(document, module, owner.get("Name")):
+        changes.extend(_grant(heir, heir.get("Name"),
+                              association_name=qualified, inherited=True))
+    return document, changes

@@ -66,6 +66,77 @@ class ListOf:
         self.item_name = item_name
 
 
+# The primitives a mapping can carry, which is narrower than the ones a
+# structure can hold: a mapping binds its leaf to a value type, and only these
+# four have one that has been read back from a unit Studio Pro wrote. A
+# sample payload with a float in it produces a structure saying `Decimal`,
+# and a mapping over that leaf has nothing to bind it to - see `_map_value`.
+SAMPLE_FOR = {"String": "text", "Integer": 0, "Boolean": False,
+              "DateTime": "2026-01-01T00:00:00"}
+
+
+def schema_from_json(node, path="schema"):
+    """An `Obj` tree from the plain-JSON form a caller can write and read.
+
+        {"entity": "MyModule.MyEntity",
+         "fields": {
+           "name":  {"attribute": "Name", "type": "String"},
+           "lines": {"list": {"entity": "MyModule.MyLine",
+                              "association": "MyModule.MyLine_MyEntity",
+                              "fields": {...}}}}}
+
+    An attribute may be named short - `"Name"` - and is qualified against the
+    entity it sits under, because repeating the entity on every leaf is how a
+    mapping ends up binding one field to another entity's attribute without
+    anybody noticing. Give it a qualified name and it is taken as written.
+
+    `sample` is what Studio Pro shows in the editor and what the mapping
+    stores as `OriginalValue`; it is derived from the type when not given,
+    because a plausible value carries no information and asking for one on
+    every leaf is noise.
+    """
+    if not isinstance(node, dict):
+        raise ValueError(f"{path} should be an object, and is a "
+                         f"{type(node).__name__}")
+    entity = node.get("entity")
+    if not entity:
+        raise ValueError(f"{path} needs an 'entity' - the entity this JSON "
+                         f"object binds to, as MyModule.MyEntity")
+    fields = node.get("fields")
+    if not isinstance(fields, dict) or not fields:
+        raise ValueError(f"{path} needs 'fields', an object of JSON key to "
+                         f"what it binds to")
+
+    built = {}
+    for key, field in fields.items():
+        where = f"{path}.fields.{key}"
+        if not isinstance(field, dict):
+            raise ValueError(f"{where} should be an object")
+        if "list" in field:
+            built[key] = ListOf(schema_from_json(field["list"],
+                                                 f"{where}.list"),
+                                item_name=field.get("item_name"))
+        elif "fields" in field or "entity" in field:
+            built[key] = schema_from_json(field, where)
+        elif "attribute" in field:
+            primitive = field.get("type", "String")
+            if primitive not in SAMPLE_FOR:
+                raise ValueError(
+                    f"{where} has type {primitive!r}; the primitives a "
+                    f"contract carries are {', '.join(sorted(SAMPLE_FOR))}")
+            attribute = field["attribute"]
+            if "." not in attribute:
+                attribute = f"{entity}.{attribute}"
+            built[key] = Attr(attribute, primitive,
+                              field.get("sample", SAMPLE_FOR[primitive]))
+        else:
+            raise ValueError(
+                f"{where} says nothing about what it binds to: give it an "
+                f"'attribute' for a value, 'fields' for a nested object, or "
+                f"'list' for an array")
+    return Obj(entity, built, association=node.get("association"))
+
+
 def _sample(node):
     if isinstance(node, Attr):
         return node.sample
@@ -213,7 +284,19 @@ def _map_value(kind, path, exposed, attribute, primitive, sample, is_key):
 
     It carries neither `Children` nor `Association`, measured on an import and
     an export mapping over the same structure, both written by Studio Pro.
+
+    The primitive has to be one with a value type behind it. A structure built
+    from a sample can infer `Decimal` from a float, and a mapping over that
+    leaf has nothing to bind it to - which would be a `KeyError` from inside
+    the encoder rather than a sentence about the payload.
     """
+    if primitive not in DATA_TYPE:
+        raise ValueError(
+            f"A mapping leaf cannot be {primitive!r}: there is no measured "
+            f"value type for it. The ones a mapping carries are "
+            f"{', '.join(sorted(DATA_TYPE))}. If this came from a sample "
+            f"payload, the number in it was read as a {primitive}."
+        )
     return doc(
         f"{kind}Mappings$ValueMappingElement",
         Attribute=attribute,

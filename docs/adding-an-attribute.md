@@ -104,6 +104,59 @@ the repaired state was not byte-compared, because the click lives in Studio
 Pro's in-memory model until a save — see
 [editing-alongside-studio-pro.md](editing-alongside-studio-pro.md).)
 
+## 🔴 It is also every entity that inherits from this one
+
+Measured 2026-12-03, the expensive way: a write that satisfied every guard the
+engine had produced `CE0066` on a real app anyway. The entity had three
+specialisations, and nothing had touched their access rules.
+
+**A specialisation's access rules carry one entry per member of every
+ancestor**, and the entry names the member by the qualified name of the entity
+that *declares* it — not of the one that inherits it.
+
+```python
+# on the heir, for an attribute declared on the generalisation
+{"$Type": "DomainModels$MemberAccess",
+ "AccessRights": "ReadWrite",            # the HEIR's own rule default
+ "Association": "",
+ "Attribute": "MyModule.MyEntity.MyAttribute"}   # the ANCESTOR's name
+```
+
+Swept over every domain model of that app, the rule has no exceptions in
+either direction:
+
+| | |
+|---|---|
+| rules on a specialisation carrying **every** inherited attribute | 276 of 276 |
+| rules carrying **every** inherited association | 1,167 of 1,167 |
+| inherited entries naming the declaring ancestor | 2,490 |
+| …naming the heir instead | 0 |
+
+The rights come from the **heir's** own rule, not the ancestor's — the two
+entities have different rules, with different defaults, and there is no
+positional mapping between them.
+
+### ⚠️ Which makes adding an attribute a multi-document edit, sometimes
+
+A specialisation is an entity in a domain model, and a domain model is one
+unit per module. So an attribute added to an entity whose heirs are all in the
+same module is still one write; one whose heirs are elsewhere is a write to
+several units, with no atomicity and the whole-plan dry pass to run first.
+
+The shape of that, in the same app:
+
+| | |
+|---|---|
+| entities that are a generalisation of anything | 32 of 622 |
+| …of those, with at least one heir in another module | 14 |
+| specialisations whose parent is in another module | 201 of 241 |
+
+So the common entity is unaffected, the awkward case is a minority, and
+cross-module inheritance is the *normal* way inheritance is used here rather
+than an oddity. A tool scoped to one document can only refuse that case, and
+the refusal has to name the heirs — `CE0066` will not, since it names the
+module and not even the entity.
+
 ## Removal is symmetric
 
 Measured on the same entity, from a commit where Studio Pro deleted three
@@ -141,6 +194,9 @@ which is a different and probably louder kind of broken.
 
 ## Not exercised yet
 
+- An attribute added to an entity whose heirs are in **other modules**. The
+  rule above says what those documents need; writing several domain models in
+  one operation is what has not been done.
 - An access rule whose `DefaultMemberAccessRights` is `None`.
 - An entity with no access rules at all — does `CE0066` still apply, or is
   there nothing to be out of date with?

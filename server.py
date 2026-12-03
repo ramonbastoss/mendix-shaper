@@ -1,7 +1,8 @@
-from mcp.server.fastmcp import FastMCP
+﻿from mcp.server.fastmcp import FastMCP
 
 from tools._utils import refuse_unknown_arguments
 from tools.close_app import close_app
+from tools.create_document import create_document
 from tools.edit_domainmodel import edit_domainmodel
 from tools.list_projects import list_projects
 from tools.open_app import open_app
@@ -134,7 +135,14 @@ def tool_edit_domainmodel(module: str, operations: list,
        "new_parent": "MyThirdEntity", "rights_from": "MyEntity_Sibling"}
     add_attribute also writes one MemberAccess into every access rule on that
     entity, with that rule's own default rights, because an attribute without
-    them is an app that fails its next consistency check with CE0066.
+    them is an app that fails its next consistency check with CE0066. It does
+    the same for every entity that INHERITS from it, since an inherited member
+    appears in the specialisation's rules too, named after the entity that
+    declares it. It REFUSES when one of those heirs is in another module: that
+    is a second document, which one call cannot write atomically, and doing
+    only this module's half leaves the app broken and this tool reporting
+    success. The refusal names the heirs - CE0066 would not, it names only the
+    module.
     move_association_end reissues the association's GUID, because that GUID is
     the primary key of its row in the database catalogue and keeping it makes
     the database synchronisation fail on a duplicate key long after mx check
@@ -157,6 +165,55 @@ def tool_edit_domainmodel(module: str, operations: list,
     If 'project' is omitted, the configured default is used.
     """
     return edit_domainmodel(module, operations, project, dry_run, expect_state)
+
+
+@mcp.tool()
+def tool_create_document(module: str, documents: list,
+                         project: str = None, dry_run: bool = True,
+                         expect_state: dict = None) -> dict:
+    """
+    Create documents in a module: folders, JSON structures, mappings, a
+    published REST service. 'documents' is a list of objects, each with a
+    'kind', created in the order given - so a folder earlier in the list is a
+    container for what comes after it.
+      {"kind": "folder", "name": "MyFeature"}
+      {"kind": "json_structure", "name": "JSON_MyThing", "folder": "MyFeature",
+       "schema": {...}}  or  {"sample": {...a payload to read the shape off}}
+      {"kind": "export_mapping", "name": "EXM_MyThing",
+       "structure": "JSON_MyThing", "schema": {...}}
+      {"kind": "import_mapping", "name": "IMM_MyThing",
+       "structure": "JSON_MyThing", "schema": {...}, "keys": ["id"]}
+      {"kind": "rest_service", "name": "MyService", "path": "myservice",
+       "roles": ["MyRole"], "resources": [{"name": "things", "operations":
+       [{"method": "GET", "path": "/things", "microflow": "PRS_MyThing_Get",
+         "export_mapping": "EXM_MyThing", "summary": "..."}]}]}
+    A 'schema' says what the JSON looks like AND what each piece binds to, in
+    one description, so a structure and the mappings over it cannot drift
+    apart - a mapping whose path is one character off its structure is not an
+    error Mendix reports, it is a leaf that silently carries nothing:
+      {"entity": "MyModule.MyEntity",
+       "fields": {"name": {"attribute": "Name", "type": "String"},
+                  "lines": {"list": {"entity": "MyModule.MyLine",
+                                     "association": "MyModule.MyLine_MyEntity",
+                                     "fields": {...}}}}}
+    Naming 'keys' on an import mapping turns a POST into an upsert: posting
+    the same key twice updates one row instead of making a second.
+    Names written without a dot are taken as this module's.
+    DRY RUN BY DEFAULT, same two-step as tool_edit_domainmodel: the first call
+    creates nothing and returns the list plus 'state'; pass that back as
+    'expect_state' with dry_run=false to apply. It refuses if anything has
+    taken one of these names in the meantime.
+    UNLIKE the editing tools, this one is NOT atomic: several documents are
+    several units and several transactions. Every check runs over the whole
+    plan before the first unit is created, and if creating still stops partway
+    the reply lists exactly which documents exist. Undo with git.
+    A microflow is not created here. It is created and filled in one call -
+    an empty microflow is not something anybody asks for - so it arrives with
+    the vocabulary that fills it.
+    Close Studio Pro first (tool_close_app).
+    If 'project' is omitted, the configured default is used.
+    """
+    return create_document(module, documents, project, dry_run, expect_state)
 
 
 # --- and then, over all of them ---------------------------------------------

@@ -166,6 +166,20 @@ shape of the surface is better proven on the operation with the simplest
 failure story, and because a half-applied rename is the worst failure in the
 list.
 
+- [ ] **An edit to a generalisation is an edit to every heir, and the heirs
+      are usually elsewhere.** Found on 2026-12-03 by the first real run: a
+      write that satisfied every guard in the engine produced `CE0066` anyway,
+      because a specialisation's access rules carry an entry for every member
+      of every ancestor and nothing had touched them. Same-module heirs are
+      handled - they are in the same unit - and `tool_edit_domainmodel`
+      refuses when an heir is in another module, naming it. That refusal is
+      honest and it is still a refusal: measured on a real app, 14 of the 32
+      entities that are a generalisation of anything have an heir outside
+      their module, and 201 of 241 specialisations sit outside their parent's
+      module, so cross-module inheritance is the normal way it is used here.
+      Lifting it means an operation that writes several domain models, which
+      is the same multi-unit shape as `rename` and wants the same whole-plan
+      dry pass. See `docs/adding-an-attribute.md`.
 - [ ] **`rename.plan()` has no right-hand boundary.** `engine/rename.py` ends in
       `value.replace(old, new)`, so renaming `MyEntity` also rewrites the
       `MyEntity` inside `MyEntitySomething`. In a script the plan is read before
