@@ -22,12 +22,23 @@ import sqlite3
 import uuid
 
 from engine import storage
+from engine.documents import objects
 
 # The unit type for a module is `Projects$ModuleImpl`, not `Projects$Module`.
 # Looking for the latter finds nothing and silently yields a model where every
 # document has no module - which looks like a model with no modules rather
 # than like a bug.
 MODULE_TYPE = "Projects$ModuleImpl"
+
+# Where the app says which language it is written in. Measured on an app of
+# ~5,750 units: exactly one unit of this type, carrying exactly one
+# `DefaultLanguageCode`. Worth knowing because a `Texts$Text` - a caption, a
+# microflow's concurrency message - carries one translation per language, and
+# a document built with a language the app does not have is a document whose
+# text is simply never shown. The same app held 14 other language codes, all
+# of them belonging to marketplace modules that ship their own translations,
+# so counting the most frequent code would have answered this wrong.
+SETTINGS_TYPE = "Settings$ProjectSettings"
 
 # Keys whose value is a qualified name, and what kind of thing it names.
 # `member` is `Module.Entity.Member` and resolves differently - see `resolve`.
@@ -41,13 +52,135 @@ REFERENCE_KEYS = {
 
 
 def _only_objects(items):
-    """Drop the leading integer marker a `.mxunit` list carries.
+    """Drop the leading integer marker a `.mxunit` list carries."""
+    return objects(items)
 
-    See the note in `documents.py`: the first element of a list is a marker,
-    not an element. Iterating `Entities` without this gets an `int` where an
-    entity was expected.
+
+# The kinds of qualified name the model defines, and what each one looks like:
+#
+#   entity        Module.Entity
+#   attribute     Module.Entity.Attribute
+#   association   Module.Association
+#   document      Module.Document        - anything that is a unit with a name
+#   microflow     Module.Microflow       - also in `document`, narrowed
+#   parameter     Module.Callable.Parameter
+#   role          Module.ModuleRole
+#
+# `microflow` is a subset of `document` on purpose: a reference under a
+# `Microflow` key has to name a microflow and not merely a document, and
+# resolving it against the wider set would accept a page.
+NAME_KINDS = ("entity", "attribute", "association", "document", "microflow",
+              "parameter", "role")
+
+
+def empty_index():
+    return {kind: set() for kind in NAME_KINDS}
+
+
+# Eight kinds of document own parameters, and they keep them in two different
+# places. Measured over a real app: a microflow, a nanoflow and a rule hold
+# theirs as nodes inside `ObjectCollection` - they are drawn on the canvas -
+# while a page, a snippet, a Java action, a JavaScript action and a data set
+# hold theirs in a plain `Parameters` list.
+#
+# ⚠️ Indexing only the first two, which is the obvious reading of "a parameter
+# belongs to a microflow", reported **2,421** live references as resolving to
+# nothing on an app that passes `mx check`: a page's parameter is named the
+# same three-part way as a microflow's, by anything that opens that page.
+PARAMETERS_IN_OBJECTS = ("Microflows$Microflow", "Microflows$Nanoflow",
+                         "Microflows$Rule")
+PARAMETERS_IN_LIST = ("Forms$Page", "Forms$Snippet", "JavaActions$JavaAction",
+                      "JavaScriptActions$JavaScriptAction",
+                      "DataSets$DataSet")
+
+# A layout has a third arrangement again: its placeholders are named the same
+# three-part way by every page that fills one, and they are not in a list of
+# their own - they are `Forms$Placeholder` widgets anywhere in the layout's
+# widget tree. 632 live references in one app name one.
+PLACEHOLDER_TYPE = "Forms$Placeholder"
+
+# A folder is a unit with a name and is **not** part of the qualified
+# namespace: a document inside a folder is still `Module.Document`, with no
+# folder in between. Indexing folder names makes a dead reference resolve
+# whenever a folder happens to share the name of the entity that was deleted,
+# which is not a rare coincidence - a module's folder is often named after the
+# thing it holds. Measured: 37 references to an entity that no longer exists
+# were accepted by a folder of the same name.
+FOLDER_TYPE = "Projects$Folder"
+
+
+def _placeholders(document):
+    """Every placeholder name declared anywhere in a layout."""
+    found = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            if node.get("$Type") == PLACEHOLDER_TYPE and node.get("Name"):
+                found.append(node["Name"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(document)
+    return found
+
+
+def index_names(document, module, index=None):
+    """Add every qualified name `document` defines to `index`.
+
+    Shared by the model's own index and by the pre-write check, which has to
+    build the index of the model *as it will be* - the current one plus what a
+    batch of writes adds. Two implementations of this would drift, and the
+    direction they drift in is a new document whose own names the check does
+    not know about, so a microflow calling the microflow next to it in the
+    same batch is reported as resolving to nothing.
     """
-    return [x for x in items if isinstance(x, dict)]
+    index = empty_index() if index is None else index
+    kind = document.get("$Type", "")
+    name = document.get("Name")
+
+    if kind == "DomainModels$DomainModel":
+        for entity in objects(document.get("Entities", [])):
+            qualified = f"{module}.{entity.get('Name')}"
+            index["entity"].add(qualified)
+            for attribute in objects(entity.get("Attributes", [])):
+                index["attribute"].add(f"{qualified}.{attribute.get('Name')}")
+        associations = (document.get("Associations", []) +
+                        document.get("CrossAssociations", []))
+        for association in objects(associations):
+            index["association"].add(f"{module}.{association.get('Name')}")
+        return index
+
+    if kind == "Security$ModuleSecurity":
+        for role in objects(document.get("ModuleRoles", [])):
+            index["role"].add(f"{module}.{role.get('Name')}")
+        return index
+
+    if not name or kind == FOLDER_TYPE:
+        return index
+
+    index["document"].add(f"{module}.{name}")
+
+    # A rule is called under a `Microflow` key - that is what the model names
+    # the thing a split calls - so it belongs in this set or 14 live calls in
+    # a real app read as calls to nothing.
+    if kind in ("Microflows$Microflow", "Microflows$Rule"):
+        index["microflow"].add(f"{module}.{name}")
+
+    if kind == "Forms$Layout":
+        for placeholder in _placeholders(document):
+            index["parameter"].add(f"{module}.{name}.{placeholder}")
+
+    if kind in PARAMETERS_IN_OBJECTS:
+        for node in objects(document["ObjectCollection"]["Objects"]):
+            if node.get("$Type") == "Microflows$MicroflowParameter":
+                index["parameter"].add(f"{module}.{name}.{node.get('Name')}")
+    elif kind in PARAMETERS_IN_LIST:
+        for node in objects(document.get("Parameters", [])):
+            index["parameter"].add(f"{module}.{name}.{node.get('Name')}")
+    return index
 
 
 class Model:
@@ -59,6 +192,7 @@ class Model:
         self._parent = {}     # unit id -> container unit id (None at the root)
         self._module = {}     # unit id -> module name, memoised
         self.names = {}       # kind -> set of qualified names
+        self.module_names = set()   # every module this app declares
 
     # ------------------------------------------------------------- reading --
 
@@ -115,6 +249,21 @@ class Model:
         self._module[unit_id] = None
         return None
 
+    def default_language(self):
+        """The language this app is written in, as `en_US`, or `None`.
+
+        Anything built with a `Texts$Text` in it needs this: the translation
+        goes under a language code, and the right one is the app's, not the
+        builder's. Returns `None` rather than guessing when the settings unit
+        is missing, so a caller can refuse instead of writing a text nobody
+        will ever see.
+        """
+        for _, document in self.documents(SETTINGS_TYPE):
+            code = document.get("DefaultLanguageCode")
+            if code:
+                return code
+        return None
+
     def documents(self, unit_type=None):
         """Yield `(unit_id, document)`, optionally filtered by `$Type`."""
         for unit_id, document in self.units.items():
@@ -124,26 +273,14 @@ class Model:
     # --------------------------------------------------------------- names --
 
     def _build_name_index(self):
-        index = {"entity": set(), "attribute": set(),
-                 "association": set(), "document": set()}
+        index = empty_index()
         for unit_id, document in self.units.items():
+            if self.type_of(unit_id) == MODULE_TYPE:
+                self.module_names.add(self.name_of(unit_id))
+                continue
             module = self.module_of(unit_id)
-            if not module:
-                continue
-            name = self.name_of(unit_id)
-            if name and self.type_of(unit_id) != MODULE_TYPE:
-                index["document"].add(f"{module}.{name}")
-            if self.type_of(unit_id) != "DomainModels$DomainModel":
-                continue
-            for entity in _only_objects(document.get("Entities", [])):
-                index["entity"].add(f"{module}.{entity.get('Name')}")
-                for attribute in _only_objects(entity.get("Attributes", [])):
-                    index["attribute"].add(
-                        f"{module}.{entity.get('Name')}.{attribute.get('Name')}")
-            associations = (document.get("Associations", []) +
-                            document.get("CrossAssociations", []))
-            for association in _only_objects(associations):
-                index["association"].add(f"{module}.{association.get('Name')}")
+            if module:
+                index_names(document, module, index)
         self.names = index
 
     def resolve(self, value, kind):

@@ -14,6 +14,13 @@
 # running tool_validate_model again.
 /temp/
 
+# Working material on its way into engine/. It is customer code - real module
+# and entity names, Portuguese identifiers - rescued from a session scratchpad
+# so it cannot be lost. Nothing here is published: a file leaves this folder
+# only once it has been generalised into engine/ and the leak checker is happy
+# with it. Keep this rule above any rule that could match a .py by name.
+/_promover/
+
 # Python
 __pycache__/
 *.pyc

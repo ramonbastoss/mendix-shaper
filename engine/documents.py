@@ -20,6 +20,19 @@ never notices; callers that index into a list by hand have to filter with
 """
 
 
+def objects(items):
+    """The real elements of a `.mxunit` list, without the leading marker.
+
+    Every list in a unit starts with an integer that is not an element, so
+    every caller that iterates one has to drop it. Each caller writing its own
+    filter is how a marker ends up being read as an entity: the failure is an
+    `AttributeError` three frames away from the list that caused it.
+
+    Takes anything, including a missing key's `[]`, and returns a plain list.
+    """
+    return [x for x in items if isinstance(x, dict)]
+
+
 def walk(document, path=""):
     """Yield `(path, value)` for every leaf, in document order.
 
