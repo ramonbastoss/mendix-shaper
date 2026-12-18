@@ -23,18 +23,19 @@ errors from one import. Inside a tool there is one loop and one thing
 deciding what reaches disk.
 """
 
-from engine import contracts, projects, rest, storage, verify
+from engine import (constants, contracts, microflows, projects, rest, storage,
+                    verify)
 from engine.model import Model
 from engine.shapes import new_id, as_str
 from tools._utils import require_mpr, resolve_project
 
-# What a document can be. `microflow` is absent on purpose and not by
-# oversight: a microflow is created *and filled* in one call - an empty one is
-# not a sentence anybody says - so it arrives with the vocabulary that fills
-# it, and that vocabulary is the editing tool's.
+# What a document can be. A microflow is created *and filled* in one call -
+# an empty one is not a sentence anybody says - so it arrives with the same
+# step vocabulary the editing tool splices, and one builder per action serves
+# both paths.
 BUILT = ("folder", "json_structure", "export_mapping", "import_mapping",
-         "rest_service")
-PLANNED = ("microflow", "constant", "enumeration")
+         "rest_service", "constant", "microflow")
+PLANNED = ("enumeration",)
 
 # Which collection of its container a unit joins. Measured across 5,772 rows:
 # `Documents` for a document in a module or a folder, `Folders` for a folder.
@@ -91,6 +92,46 @@ def _build_import_mapping(spec, module, _id):
         as_array=bool(spec.get("as_array")), _id=_id)
 
 
+def _build_constant(spec, module, _id):
+    """A constant, with the value it holds when nobody overrides it.
+
+    ⚠️ `exposed_to_client` is not a formatting flag. An exposed constant is
+    sent to every browser that loads the app, signed in or not, so a secret
+    in one is a secret published - which is why it is off unless asked for,
+    and why a deployment overrides the value per environment rather than the
+    model carrying the real one.
+    """
+    name, kind = _need(spec, "name", "type")
+    if "value" not in spec:
+        raise ValueError(
+            f"The constant {name!r} needs a 'value' - what it holds when no "
+            f"environment overrides it. It is read rather than required so "
+            f"that an empty string stays a legal default; leaving the key out "
+            f"is the mistake."
+        )
+    return constants.constant(
+        name, kind, spec["value"],
+        exposed_to_client=bool(spec.get("exposed_to_client")),
+        documentation=spec.get("documentation", ""), _id=_id)
+
+
+def _build_microflow(spec, module, _id):
+    """A microflow, parameters and body and all, in one document.
+
+    The body is the step vocabulary of `tool_edit_microflow`'s `insert_steps`,
+    with one thing a spliced body cannot have: a `split` whose branches each
+    end on their own. Splicing has to rejoin what it cut into; this is laying
+    down a graph that joins nothing.
+    """
+    name, body = _need(spec, "name", "body")
+    return microflows.build_flow(
+        name, body,
+        parameters=spec.get("parameters") or (),
+        returns=spec.get("returns"),
+        roles=tuple(spec.get("roles") or ()),
+        documentation=spec.get("documentation", ""), _id=_id)
+
+
 def _build_rest_service(spec, module, _id):
     name, path, resources = _need(spec, "name", "path", "resources")
     built = []
@@ -131,6 +172,8 @@ BUILDERS = {
     "export_mapping": _build_export_mapping,
     "import_mapping": _build_import_mapping,
     "rest_service": _build_rest_service,
+    "constant": _build_constant,
+    "microflow": _build_microflow,
 }
 
 
@@ -164,10 +207,14 @@ def _plan(model, module, documents):
         kind = spec.get("kind")
         if kind in PLANNED:
             raise ValueError(
-                f"{where}: {kind!r} is not built here yet. A microflow is "
-                f"created and filled in one call, so it arrives with the "
-                f"vocabulary that fills it; a constant and an enumeration are "
-                f"waiting on a capture of what Studio Pro writes for them. "
+                f"{where}: {kind!r} is not created here yet. Its shape IS "
+                f"measured - see `engine/enumerations.py` and "
+                f"`docs/editing-value-documents.md`, and tool_edit_document "
+                f"adds, renames and removes its values - but creating one "
+                f"from nothing is not wired into this tool. What stops it is "
+                f"not the document: an enumeration created empty is a "
+                f"half-thing, and its values carry captions per language, "
+                f"which is a second vocabulary this tool does not speak yet. "
                 f"Built today: {', '.join(BUILT)}")
         if kind not in BUILDERS:
             raise ValueError(f"{where}: no document kind named {kind!r}. "
@@ -229,7 +276,7 @@ def _check_bindings(model, planned):
         schema = spec.get("schema")
         if not isinstance(schema, dict):
             continue
-        for kind, value in _bindings(schema):
+        for kind, value in contracts.bindings(schema):
             if value.split(".")[0] in verify.UNINDEXED_MODULES:
                 continue
             # `member` is checked through the inheritance chain here rather
@@ -243,31 +290,6 @@ def _check_bindings(model, planned):
                     f"{document.get('Name')}: the schema binds to {kind} "
                     f"{value!r}, which resolves to nothing")
     return problems
-
-
-def _bindings(schema, found=None):
-    """`(kind, qualified name)` for everything a schema claims to bind to."""
-    found = [] if found is None else found
-    entity = schema.get("entity")
-    if entity:
-        found.append(("entity", entity))
-    for field in (schema.get("fields") or {}).values():
-        if not isinstance(field, dict):
-            continue
-        if "list" in field and isinstance(field["list"], dict):
-            _bindings(field["list"], found)
-        elif "fields" in field or "entity" in field:
-            _bindings(field, found)
-        elif "attribute" in field:
-            attribute = field["attribute"]
-            if "." not in attribute:
-                attribute = f"{entity}.{attribute}"
-            found.append(("member", attribute))
-        if field.get("association"):
-            found.append(("association", field["association"]))
-    if schema.get("association"):
-        found.append(("association", schema["association"]))
-    return found
 
 
 def _already_there(model, module, planned):

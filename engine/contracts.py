@@ -16,9 +16,11 @@ separately: one description, three documents, no drift.
 Everything here is a builder. Nothing writes.
 """
 
+import copy
 import json
 from collections import OrderedDict
 
+from engine.documents import objects
 from engine.shapes import DATA_TYPE, M_MAPPING, doc, lst, t_unknown
 
 # What Studio Pro names the object sitting inside a root-level array, measured
@@ -273,6 +275,113 @@ def schema_structure(name, schema, as_array=False, _id=None):
         JsonSnippet=json.dumps(sample, indent=2, ensure_ascii=False),
         Name=name,
     )
+
+
+# --------------------------------------------------------------------------
+# Reading one back, and rewriting one in place
+#
+# The builders above make a document. These three are for a structure that is
+# already on disk and is about to change shape, which is a different problem:
+# the thing at risk is not this document but the mappings declared over it.
+# --------------------------------------------------------------------------
+
+def bindings(schema, found=None):
+    """`(kind, qualified name)` for everything a schema claims to bind to.
+
+    Lives here rather than in the tool that first needed it because two tools
+    need it now - one creating a contract and one reshaping a structure that
+    already has mappings over it - and a second copy of this walk is a second
+    thing to forget to extend when the schema grows a key.
+    """
+    found = [] if found is None else found
+    entity = schema.get("entity")
+    if entity:
+        found.append(("entity", entity))
+    for field in (schema.get("fields") or {}).values():
+        if not isinstance(field, dict):
+            continue
+        if "list" in field and isinstance(field["list"], dict):
+            bindings(field["list"], found)
+        elif "fields" in field or "entity" in field:
+            bindings(field, found)
+        elif "attribute" in field:
+            attribute = field["attribute"]
+            if "." not in attribute:
+                attribute = f"{entity}.{attribute}"
+            found.append(("member", attribute))
+        if field.get("association"):
+            found.append(("association", field["association"]))
+    if schema.get("association"):
+        found.append(("association", schema["association"]))
+    return found
+
+
+def element_paths(document):
+    """Every `Path` a `JsonStructure` offers, root and children alike."""
+    found = set()
+
+    def walk(elements):
+        for element in objects(elements):
+            found.add(element.get("Path"))
+            walk(element.get("Children") or [])
+
+    walk(document.get("Elements") or [])
+    return found
+
+
+def mapping_paths(document):
+    """Every `JsonPath` an export or import mapping reads from a structure.
+
+    The same tree one level over: a mapping's elements carry `JsonPath` where
+    a structure's carry `Path`, and the two are meant to be the same strings.
+    Measured over 99 mappings of two real apps - every path of every mapping
+    is a path its structure has, with no exception - which is what makes
+    "this path is about to stop existing" a thing worth refusing on rather
+    than a shape the model is already full of.
+    """
+    found = set()
+
+    def walk(elements):
+        for element in objects(elements):
+            found.add(element.get("JsonPath"))
+            walk(element.get("Children") or [])
+
+    walk(document.get("Elements") or [])
+    return {path for path in found if path}
+
+
+def replace_elements(document, built):
+    """Put a freshly built structure's shape into a copy of the one on disk.
+
+    Only `Elements` and `JsonSnippet` move across. `Name`, `Documentation`,
+    `Excluded` and `ExportLevel` are the document's own and are not part of
+    what a schema describes; the root `$ID` is the unit's identity and
+    swapping it would be a different unit under the same file name.
+
+    **By assigning those two keys, rather than by returning the built
+    document.** 33 structures of one real app carry their keys in an order
+    today's Studio Pro does not write - `Name` first - and handing back the
+    freshly built one would silently reorder them, which changes every byte
+    of the unit for a reason nobody asked for and cannot be reviewed in a
+    binary diff.
+    """
+    document = copy.deepcopy(document)
+    before = element_paths(document)
+    document["Elements"] = built["Elements"]
+    document["JsonSnippet"] = built["JsonSnippet"]
+    after = element_paths(document)
+    gone = sorted(path for path in before - after if path)
+    added = sorted(path for path in after - before if path)
+    changes = [f"the structure now has {len(after)} element(s), was "
+               f"{len(before)}"]
+    if gone:
+        changes.append(f"paths no longer in the structure: "
+                       f"{', '.join(gone[:8])}"
+                       f"{', ...' if len(gone) > 8 else ''}")
+    if added:
+        changes.append(f"paths new to the structure: {', '.join(added[:8])}"
+                       f"{', ...' if len(added) > 8 else ''}")
+    return document, changes
 
 
 # --------------------------------------------------------------------------

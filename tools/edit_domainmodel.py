@@ -36,9 +36,10 @@ DOMAIN_MODEL_TYPE = "DomainModels$DomainModel"
 # because the rule is the same one that keeps this server small: no capture,
 # no op. They are listed so that asking for one gets an answer rather than
 # "unknown op".
-BUILT = ("add_attribute", "move_association_end")
+BUILT = ("add_attribute", "move_association_end", "add_access_rule",
+         "edit_access_rule", "set_member_rights")
 PLANNED = ("create_entity", "change_attribute", "add_association",
-           "replace_association_with_path", "set_access_rules")
+           "replace_association_with_path", "delete_access_rule")
 
 
 def _find_domain_model(model, module):
@@ -122,9 +123,98 @@ def _op_move_association_end(document, module, op, model):
     )
 
 
+def _check_roles(model, roles, what):
+    """Refuse a role this app does not declare, listing the module's own.
+
+    The engine cannot do this - it holds a document and the roles live in
+    another unit - and `verify` catches it afterwards for the same reason it
+    catches a dead entity reference. Doing it here is what makes the refusal
+    name the alternatives instead of saying the write produced a problem.
+    """
+    unknown = [role for role in roles if role not in model.names["role"]]
+    if not unknown:
+        return
+    module = unknown[0].split(".")[0]
+    here = sorted(name for name in model.names["role"]
+                  if name.startswith(f"{module}."))
+    raise ValueError(
+        f"{what} names {', '.join(repr(r) for r in unknown)}, which "
+        f"{'are' if len(unknown) > 1 else 'is'} not a module role of this "
+        f"app. {module} has: "
+        f"{', '.join(here) if here else '<no roles, or no such module>'}"
+    )
+
+
+def _op_add_access_rule(document, module, op, model):
+    """`{entity, roles, members_from, xpath?, allow_create?, allow_delete?,
+       default_rights?, rights?, documentation?}`.
+
+    `members_from` is a selector for the sibling rule whose member list this
+    one copies - `{"role": "MyModule.MyRole"}`, `{"index": 0}`. It is
+    required and has no default: picking "the first rule" would make the
+    member rights of a new rule depend on list order, and the rights are the
+    half of a rule that a reviewer is least able to check afterwards.
+    """
+    entity, roles, members_from = _need(op, "entity", "roles", "members_from")
+    if isinstance(roles, str):
+        roles = [roles]
+    _check_roles(model, roles, "This access rule")
+    return domain_model.add_access_rule(
+        document, entity, roles, members_from,
+        xpath=op.get("xpath", ""),
+        allow_create=op.get("allow_create", False),
+        allow_delete=op.get("allow_delete", False),
+        default_rights=op.get("default_rights"),
+        rights=op.get("rights"),
+        documentation=op.get("documentation", ""),
+    )
+
+
+def _op_edit_access_rule(document, module, op, model):
+    """`{entity, where, roles?, xpath?, allow_create?, allow_delete?,
+       default_rights?, documentation?}`.
+
+    Everything but `entity` and `where` is optional, and left out means
+    *unchanged* - which is why `xpath` is read with a sentinel rather than
+    with `_need`: `""` is a real value here and means "no constraint", the
+    opposite of "not given".
+    """
+    entity, where = _need(op, "entity", "where")
+    roles = op.get("roles")
+    if isinstance(roles, str):
+        roles = [roles]
+    if roles:
+        _check_roles(model, roles, "This access rule")
+    return domain_model.edit_access_rule(
+        document, entity, where, roles=roles,
+        xpath=op.get("xpath"),
+        allow_create=op.get("allow_create"),
+        allow_delete=op.get("allow_delete"),
+        default_rights=op.get("default_rights"),
+        documentation=op.get("documentation"),
+    )
+
+
+def _op_set_member_rights(document, module, op, model):
+    """`{entity, where, members}` - `members` is `{name: rights}`.
+
+    Separate from `edit_access_rule` because the member list and the member
+    rights fail differently: the list is what `CE0066` is about and this does
+    not touch it, while the rights are the half of a rule nothing downstream
+    checks at all. No `_refuse_heirs_elsewhere` here - an heir's own rules
+    mention the same members whatever this rule grants, so the entry that
+    would be missing from another unit is never created.
+    """
+    entity, where, members = _need(op, "entity", "where", "members")
+    return domain_model.set_member_rights(document, entity, where, members)
+
+
 HANDLERS = {
     "add_attribute": _op_add_attribute,
     "move_association_end": _op_move_association_end,
+    "add_access_rule": _op_add_access_rule,
+    "edit_access_rule": _op_edit_access_rule,
+    "set_member_rights": _op_set_member_rights,
 }
 
 

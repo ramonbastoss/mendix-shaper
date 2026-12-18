@@ -33,9 +33,11 @@ M_DOMAIN = 3        # Entities, Attributes, AccessRules, Associations, ...
 M_ROLES = 1         # AllowedModuleRoles, AllowedRoles, AuthenticationTypes
 M_MAPPING = 2       # Elements / Children of a structure or a mapping
 M_FLOWS = 3         # Microflow.Flows, ObjectCollection.Objects, Texts.Items
+M_VALUES = 3        # Enumeration.Values - measured on all 320 of two apps
 M_PARAMS = 2        # ParameterMappings, ChangeAction.Items, CaseValues
 M_RESOURCES = 3     # Rest service Resources / Parameters
 M_OPERATIONS = 2    # Rest resource Operations
+M_WIDGETS = 2       # Forms Widgets / FooterWidgets, EntityRef Steps
 
 
 def new_id():
@@ -121,6 +123,10 @@ def t_datetime():
     return doc("DataTypes$DateTimeType")
 
 
+def t_decimal():
+    return doc("DataTypes$DecimalType")
+
+
 def t_void():
     return doc("DataTypes$VoidType")
 
@@ -137,9 +143,54 @@ def t_list(entity):
     return doc("DataTypes$ListType", Entity=entity)
 
 
+def t_enumeration(enumeration):
+    return doc("DataTypes$EnumerationType", Enumeration=enumeration)
+
+
 DATA_TYPE = {
     "String": t_string,
     "Boolean": t_boolean,
     "Integer": t_integer,
     "DateTime": t_datetime,
 }
+
+# The types a microflow or a nanoflow can be declared to return, and which of
+# them need a name alongside. The nine here are the nine measured: over 2,803
+# microflows and nanoflows of a real app, every `MicroflowReturnType` was one
+# of these and carried exactly the keys below - `$ID` and `$Type` alone, plus
+# `Entity` for an object or a list and `Enumeration` for an enumeration.
+VALUE_TYPE = {
+    "Void": (t_void, None),
+    "Boolean": (t_boolean, None),
+    "String": (t_string, None),
+    "Integer": (t_integer, None),
+    "DateTime": (t_datetime, None),
+    "Decimal": (t_decimal, None),
+    "Object": (t_object, "entity"),
+    "List": (t_list, "entity"),
+    "Enumeration": (t_enumeration, "enumeration"),
+}
+
+
+def value_type(name, of=None):
+    """The type document for a type named as a person names it.
+
+    `of` is the qualified name the type needs - the entity of an object or a
+    list, the enumeration of an enumeration - and is refused when it is given
+    for a type that takes none, rather than ignored. A type carrying a name
+    nothing reads is a unit that loads and means something else.
+    """
+    if name not in VALUE_TYPE:
+        raise ValueError(
+            f"No measured shape for the type {name!r}. Known: "
+            f"{', '.join(sorted(VALUE_TYPE))}."
+        )
+    builder, needs = VALUE_TYPE[name]
+    if needs and not of:
+        raise ValueError(
+            f"A {name} type names the {needs} it is a {name.lower()} of - "
+            f"pass 'of' as a qualified name, for instance MyModule.MyEntity."
+        )
+    if of and not needs:
+        raise ValueError(f"A {name} type names nothing, and 'of' was {of!r}.")
+    return builder(of) if needs else builder()

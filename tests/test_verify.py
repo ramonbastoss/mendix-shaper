@@ -262,18 +262,62 @@ case("a yes/no split wired only for yes is reported", half_a_condition)
 
 
 def an_enumeration_split_is_left_alone():
-    flow = sound()
-    nodes = flow.objects
+    """Built whole rather than bolted onto `sound()`.
+
+    The earlier version hung the split off the sound flow and left both the
+    activity going two ways and the end event taking two flows arriving. It
+    passed because nothing asked about either; the join check added later
+    does ask, and reported it - correctly, because that graph is `CE0709`. A
+    fixture has to be the shape it stands for.
+    """
+    flow = mf.Microflow("MyMicroflow")
+    start = flow.start()
     split = flow.split("Which?", "$x/Kind", 200, 200)
-    flow.connect(nodes[1], split)
-    flow.connect(split, nodes[2], case="First")
-    flow.connect(split, flow.end(x=1200), case="Second")
+    flow.chain(start, split)
+    flow.connect(split, flow.end(x=600, y=120), case="First")
+    flow.connect(split, flow.end(x=600, y=320), case="Second")
     problems = verify.check_microflow(flow.build())
     assert not problems, problems
 
 
 case("a split that branches on an enumeration is not a broken yes/no",
      an_enumeration_split_is_left_alone)
+
+
+def two_flows_at_one_end_event():
+    """🔴 CE0709, and the check that was missing when it was first met.
+
+    Measured over two real working copies: 1,354 and 1,330 `ExclusiveMerge`
+    take more than one flow arriving, and the only other node in either app
+    that does is one `ContinueEvent`. No end event, no activity, no split.
+    """
+    flow = sound()
+    nodes = flow.objects
+    split = flow.split("Is it?", "$x = 1", 200, 200)
+    flow.connect(split, nodes[2], case="true")
+    problems = verify.check_microflow(flow.build())
+    assert any("CE0709" in p for p in problems), problems
+
+
+case("two flows arriving at one end event is reported as CE0709",
+     two_flows_at_one_end_event)
+
+
+def a_merge_takes_both():
+    flow = mf.Microflow("MyMicroflow")
+    start = flow.start()
+    split = flow.split("Is it?", "$x = 1", 200, 200)
+    merge = flow.merge(400, 200)
+    flow.chain(start, split)
+    flow.connect(split, merge, case="true")
+    flow.connect(split, merge, case="false")
+    flow.connect(merge, flow.end(x=600))
+    assert not verify.check_microflow(flow.build()), \
+        verify.check_microflow(flow.build())
+
+
+case("a merge is the one node that takes more than one flow arriving",
+     a_merge_takes_both)
 
 
 def a_loop_body_ends_where_it_likes():

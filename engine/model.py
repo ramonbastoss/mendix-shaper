@@ -114,6 +114,10 @@ PLACEHOLDER_TYPE = "Forms$Placeholder"
 # were accepted by a folder of the same name.
 FOLDER_TYPE = "Projects$Folder"
 
+# The keys under which one document names a microflow or a nanoflow it calls,
+# opens or hands to a widget. Measured - see `Model.callers_of`.
+CALLEE_KEYS = ("Microflow", "Nanoflow")
+
 
 def _placeholders(document):
     """Every placeholder name declared anywhere in a layout."""
@@ -318,6 +322,41 @@ class Model:
                     found.append(name)
                     frontier.append(name)
         return found
+
+    def callers_of(self, qualified):
+        """Every unit that names this microflow or nanoflow, as `Module.Name`.
+
+        Two keys and no others. Measured over a real app by taking the 2,803
+        qualified flow names and finding every string in every unit equal to
+        one of them: 6,494 sit under `Microflow` and 793 under `Nanoflow`,
+        and the only other keys that matched are the project's own settings -
+        `AuthenticationMicroflow`, `AfterStartupMicroflow` and
+        `BeforeShutdownMicroflow`, one each - plus four `Converter` and one
+        `DefaultValue` that are coincidences of spelling.
+
+        The answer is the **units**, not the call sites: a page that opens a
+        microflow and a microflow that calls one are both callers, and the
+        thing a reader needs is the list of documents to go and look at. This
+        exists for `set_return_type`, the one edit whose reach leaves the unit
+        being written.
+        """
+        def names_it(node, key=None):
+            if isinstance(node, dict):
+                return any(names_it(value, this_key)
+                           for this_key, value in node.items())
+            if isinstance(node, list):
+                return any(names_it(value, key) for value in node)
+            return key in CALLEE_KEYS and node == qualified
+
+        callers = set()
+        for unit_id, document in self.units.items():
+            name = document.get("Name")
+            if not name or not names_it(document):
+                continue
+            label = f"{self.module_of(unit_id)}.{name}"
+            if label != qualified:
+                callers.add(label)
+        return callers
 
     def has_attribute(self, qualified):
         """Whether `Module.Entity.Attribute` really is an attribute of it.

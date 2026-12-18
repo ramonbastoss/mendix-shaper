@@ -417,16 +417,162 @@ case("a resource with no operations is refused", a_resource_with_no_operations)
 
 # -- the vocabulary -----------------------------------------------------------
 
-def a_microflow_is_not_made_here():
+def an_enumeration_is_not_made_here():
     fresh_app()
     result = create_in(MPR, "MyModule",
-                       [{"kind": "microflow", "name": "SUB_Whatever"}])
-    assert "not built here yet" in result["error"], result
-    assert "filled in one call" in result["error"], result
+                       [{"kind": "enumeration", "name": "ENUM_Whatever"}])
+    assert "not created here yet" in result["error"], result
+    assert "shape IS measured" in result["error"], result
+    assert "tool_edit_document" in result["error"], result
 
 
-case("a microflow says why it is not made here, not that it is unknown",
-     a_microflow_is_not_made_here)
+def a_constant_is_created():
+    fresh_app()
+    result = apply([{"kind": "constant", "name": "CONST_Token",
+                     "type": "String", "value": "a-placeholder"}])
+    assert result["success"] is True, result
+    model = Model.load(MPR)
+    constant = [d for _, d in model.documents("Constants$Constant")][0]
+    assert constant["Name"] == "CONST_Token", constant
+    assert constant["DefaultValue"] == "a-placeholder", constant
+    assert constant["Type"]["$Type"] == "DataTypes$StringType", constant
+    # Off unless asked for: an exposed constant is sent to every browser that
+    # loads the app, signed in or not.
+    assert constant["ExposedToClient"] is False, constant
+
+
+def a_constant_with_no_value():
+    """Missing is refused; empty is a value, and `_need` would conflate them."""
+    fresh_app()
+    result = create_in(MPR, "MyModule",
+                       [{"kind": "constant", "name": "CONST_Token",
+                         "type": "String"}])
+    assert "needs a 'value'" in result["error"], result
+
+    plan = create_in(MPR, "MyModule",
+                     [{"kind": "constant", "name": "CONST_Token",
+                       "type": "String", "value": ""}])
+    assert plan["success"] is True, plan
+
+
+def a_microflow_with_a_split_is_created():
+    """The shape a created microflow has that a spliced body cannot.
+
+    Both branches end on their own, so the body has no exits at all - which
+    `insert_steps` refuses and this path is for. The assertions are on the
+    four key names that cost a capture each: an association retrieve holds
+    `AssociationId`, a find is a `ListOperationsAction` - plural - holding
+    its operation under `NewOperation` and its list under `ListName`, and a
+    log message's node is an expression, stored with its quotes.
+    """
+    fresh_app()
+    result = apply([{
+        "kind": "microflow", "name": "ACT_MyEntity_Check",
+        "parameters": [{"name": "Thing", "entity": "MyModule.MyEntity"}],
+        "returns": {"entity": "MyModule.MyOtherEntity"},
+        "roles": ["MyModule.MyRole"],
+        "body": [
+            {"step": "retrieve", "from": "Thing",
+             "association": "MyModule.MyEntity_MyOtherEntity",
+             "variable": "Lines"},
+            {"step": "find", "list": "Lines",
+             "attribute": "MyModule.MyOtherEntity.Label",
+             "expression": "'wanted'", "variable": "Found"},
+            {"step": "split", "caption": "Found?",
+             "expression": "$Found != empty",
+             "true": [{"step": "end", "value": "$Found"}],
+             "false": [
+                 {"step": "log", "level": "Warning", "node": "MyAudit",
+                  "text": "Nothing matched."},
+                 {"step": "end", "value": "empty"}]},
+        ]}])
+    assert result["success"] is True, result
+
+    model = Model.load(MPR)
+    flow = [d for _, d in model.documents("Microflows$Microflow")
+            if d["Name"] == "ACT_MyEntity_Check"][0]
+    nodes = {n.get("Action", n).get("$Type"): n.get("Action", n)
+             for n in flow["ObjectCollection"]["Objects"][1:]}
+
+    over = [n for n in nodes.values()
+            if n.get("$Type") == "Microflows$RetrieveAction"
+            and n["RetrieveSource"]["$Type"]
+            == "Microflows$AssociationRetrieveSource"][0]
+    assert over["RetrieveSource"]["AssociationId"] == \
+        "MyModule.MyEntity_MyOtherEntity", over
+    assert over["RetrieveSource"]["StartVariableName"] == "Thing", over
+
+    find = nodes["Microflows$ListOperationsAction"]
+    assert find["NewOperation"]["$Type"] == "Microflows$Find", find
+    assert find["NewOperation"]["ListName"] == "Lines", find
+    assert find["ResultVariableName"] == "Found", find
+
+    log = nodes["Microflows$LogMessageAction"]
+    assert log["Node"] == "'MyAudit'", "the node lost its quotes"
+    assert log["Level"] == "Warning", log
+
+    assert len([n for n in flow["ObjectCollection"]["Objects"][1:]
+                if n.get("$Type") == "Microflows$EndEvent"]) == 2, \
+        "each branch ends on its own"
+    assert flow["AllowedModuleRoles"][1:] == ["MyModule.MyRole"], flow
+
+
+def a_branch_that_does_not_end():
+    """Refused rather than ended here: an end added would invent a return."""
+    fresh_app()
+    result = create_in(MPR, "MyModule", [{
+        "kind": "microflow", "name": "ACT_MyEntity_Check",
+        "returns": {"entity": "MyModule.MyEntity"},
+        "body": [{"step": "retrieve", "entity": "MyModule.MyEntity",
+                  "variable": "Thing", "single": True}]}])
+    assert "do not end" in result["error"], result
+    assert "invent a return value" in result["error"], result
+
+
+def a_void_microflow_gets_its_end():
+    fresh_app()
+    result = apply([{
+        "kind": "microflow", "name": "SUB_MyEntity_Touch",
+        "body": [{"step": "retrieve", "entity": "MyModule.MyEntity",
+                  "variable": "Thing", "single": True}]}])
+    assert result["success"] is True, result
+    model = Model.load(MPR)
+    flow = [d for _, d in model.documents("Microflows$Microflow")
+            if d["Name"] == "SUB_MyEntity_Touch"][0]
+    ends = [n for n in flow["ObjectCollection"]["Objects"][1:]
+            if n.get("$Type") == "Microflows$EndEvent"]
+    assert len(ends) == 1, "a void body is closed for you"
+    assert ends[0]["ReturnValue"] == "", ends[0]
+
+
+def a_retrieve_that_names_both_sources():
+    fresh_app()
+    result = create_in(MPR, "MyModule", [{
+        "kind": "microflow", "name": "SUB_MyEntity_Touch",
+        "body": [{"step": "retrieve", "entity": "MyModule.MyEntity",
+                  "association": "MyModule.MyEntity_MyOtherEntity",
+                  "from": "Thing", "variable": "Lines"}]}])
+    assert "names both" in result["error"], result
+
+
+case("an enumeration says why it is not made here, not that it is unknown",
+     an_enumeration_is_not_made_here)
+
+case("a constant is created with the value it holds", a_constant_is_created)
+
+case("a constant with no value is refused, and an empty one is not",
+     a_constant_with_no_value)
+
+case("a microflow is created with a split whose branches each end",
+     a_microflow_with_a_split_is_created)
+
+case("a branch left open in a microflow that returns something is refused",
+     a_branch_that_does_not_end)
+
+case("a void microflow has its single end added", a_void_microflow_gets_its_end)
+
+case("a retrieve naming an entity and an association is refused",
+     a_retrieve_that_names_both_sources)
 
 
 def a_schema_leaf_that_says_nothing():

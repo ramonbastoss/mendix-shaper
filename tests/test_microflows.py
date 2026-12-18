@@ -219,5 +219,73 @@ case("a microflow can be built under the identity it will be stored as",
      pinned_root_identity)
 
 
+# -- the three shapes a capture paid for --------------------------------------
+
+def a_list_operation_answers_with_its_operation():
+    """The 212-of-263 case, the same trap `AggregateAction` taught.
+
+    Every list operation is one `$Type`, and naming the type would make
+    `{"step": "..."}` match a `Head` where a `Find` was meant. Measured over
+    one real app: 263 of them, `Head` 110 and `Find` 51.
+    """
+    builder = mf.Microflow("SUB_Thing")
+    found = builder.activity(
+        mf.list_find("Things", "My.Thing.Code", "'wanted'", "Found"), 0, 0)
+    assert mf.step_word(found) == "find", mf.step_word(found)
+
+    head = builder.activity(
+        {"$Type": "Microflows$ListOperationsAction",
+         "NewOperation": {"$Type": "Microflows$Head"}}, 0, 0)
+    assert mf.step_word(head) == "head", \
+        "a head must not answer to the word a find answers to"
+    assert mf.variable_of(found) == "Found", mf.variable_of(found)
+
+
+def a_log_node_keeps_its_quotes():
+    """`Node` is an expression. Quoting here is what a caller cannot get wrong."""
+    bare = mf.log_message("Warning", "MyAudit", "Something happened.")
+    assert bare["Node"] == "'MyAudit'", bare["Node"]
+    already = mf.log_message("Warning", "'MyAudit'", "Something happened.")
+    assert already["Node"] == "'MyAudit'", "a quoted node was quoted twice"
+    assert bare["MessageTemplate"]["Parameters"] == [2], bare["MessageTemplate"]
+
+
+def a_log_level_that_is_not_one():
+    mf.log_message("Loud", "MyAudit", "Something happened.")
+
+
+def an_association_retrieve_holds_associationid():
+    """The key a reader renders as `association` and the model stores as this."""
+    action = mf.retrieve_association("Thing", "My.Thing_Line", "Lines")
+    source = action["RetrieveSource"]
+    assert source["$Type"] == "Microflows$AssociationRetrieveSource", source
+    assert source["AssociationId"] == "My.Thing_Line", source
+    assert "Association" not in source, "the rendered spelling was written"
+    assert action["ResultVariableName"] == "Lines", action
+
+
+def a_type_is_written_one_way():
+    assert mf.data_type({"type": "String"})["$Type"] == "DataTypes$StringType"
+    assert mf.data_type({"entity": "My.Thing"})["Entity"] == "My.Thing"
+    assert mf.data_type({"list": "My.Thing"})["$Type"] == "DataTypes$ListType"
+    assert mf.data_type(None)["$Type"] == "DataTypes$VoidType"
+
+
+def a_type_that_names_two_things():
+    mf.data_type({"type": "String", "entity": "My.Thing"})
+
+
+case("a list operation answers with its operation, not its type",
+     a_list_operation_answers_with_its_operation)
+case("a log message's node is stored as an expression", a_log_node_keeps_its_quotes)
+case("a log level that is not one is refused", a_log_level_that_is_not_one,
+     expect_error=True)
+case("an association retrieve holds AssociationId",
+     an_association_retrieve_holds_associationid)
+case("a type is written one way for all three uses", a_type_is_written_one_way)
+case("a type naming two things is refused", a_type_that_names_two_things,
+     expect_error=True)
+
+
 print(f"\n{PASSED} passed, {FAILED} failed")
 sys.exit(1 if FAILED else 0)

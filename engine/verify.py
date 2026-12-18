@@ -28,6 +28,7 @@ and documents that are already in hand.
 
 from collections import defaultdict
 
+from engine import microflows
 from engine import model as model_module
 from engine import storage
 from engine.documents import objects
@@ -50,6 +51,13 @@ REFERENCE_KINDS = {
     "Microflow": "microflow",
     "Parameter": "parameter",
     "JavaAction": "document",
+    # Measured before adding it, because widening this list can only add
+    # refusals and a false one is worse than the check is worth: across two
+    # real apps, all 777 `JavaScriptAction` references and every `Parameter`
+    # under one of them resolve against the index. A JavaScript action is a
+    # unit with a name, so it is in `document`, and its parameters are in
+    # `parameter` already - `model.PARAMETERS_IN_LIST` lists its type.
+    "JavaScriptAction": "document",
     "JsonStructure": "document",
     "ImportMapping": "document",
     "ExportMapping": "document",
@@ -135,6 +143,16 @@ def resolves(index, value, kind):
     return value in index[kind]
 
 
+# Keys whose value is a **list of** qualified names rather than one. They need
+# their own line because the strings sit in the list and not under a key, so
+# the walk below never sees a key to look up - a role named by a microflow or
+# by an access rule was invisible to this check until it was written down
+# here. `AllowedRoles` is the project-level list, the same shape.
+REFERENCE_LIST_KINDS = {
+    "AllowedModuleRoles": "role",
+}
+
+
 def references(document, path=""):
     """Every `(kind, value, where)` in a document that is a qualified name."""
     found = []
@@ -142,6 +160,11 @@ def references(document, path=""):
         for key, value in document.items():
             if key in REFERENCE_KINDS and isinstance(value, str) and value:
                 found.append((REFERENCE_KINDS[key], value, f"{path}.{key}"))
+            if key in REFERENCE_LIST_KINDS and isinstance(value, list):
+                for position, item in enumerate(value):
+                    if isinstance(item, str) and item:
+                        found.append((REFERENCE_LIST_KINDS[key], item,
+                                      f"{path}.{key}[{position}]"))
             found.extend(references(value, f"{path}.{key}"))
     elif isinstance(document, list):
         for position, value in enumerate(document):
@@ -206,6 +229,28 @@ TERMINAL = ("Microflows$EndEvent", "Microflows$ErrorEvent",
             "Microflows$ContinueEvent", "Microflows$BreakEvent")
 
 BOOLEAN_CASES = {"true", "false"}
+
+# 🔴🔴 **Only a merge accepts more than one sequence flow arriving.** Measured
+# over two real working copies of one app, every node of every flow, 27,794
+# and 27,331 sequence flows: 1,354 and 1,330 `ExclusiveMerge` take two or more,
+# and the only other node in either app that does is **one** `ContinueEvent`.
+# No activity, no split, no end event, not once.
+#
+# This is the check that was missing, and the cost of missing it is on record.
+# A body spliced in with two open exits joined both of them straight onto the
+# node that followed the anchor; the graph was sound - every node reachable,
+# every pointer naming a node of the flow - so `check_microflow` passed it,
+# and `mx check` then refused the unit with **`CE0709` "Flow is not accepted
+# by origin or destination"**. The write had already happened.
+#
+# ⚠️ The theory that was believed at the time was that the two flows collided
+# on one `DestinationConnectionIndex`. The measurement does not support it:
+# 7 and 8 real merges take two flows at the *same* index in apps that pass
+# `mx check`. The index is not what the destination refuses. **The node type
+# is.** Two paths that come back together need a merge to come back together
+# *at*, and nothing else will stand in for one.
+JOINS = ("Microflows$ExclusiveMerge", "Microflows$ContinueEvent",
+         "Microflows$BreakEvent")
 
 
 def _collect(document):
@@ -285,6 +330,14 @@ def check_microflow(document):
         if (kind != "Microflows$StartEvent" and not incoming[node_id]
                 and node_id not in entries):
             problems.append(f"{name}: {short} is unreachable")
+        # Before the terminal skip below, not after it: an end event is
+        # terminal **and** is one of the two nodes the real CE0709 landed on.
+        if len(incoming[node_id]) > 1 and kind not in JOINS:
+            problems.append(
+                f"{name}: {len(incoming[node_id])} flows arrive at one "
+                f"{short}, and only a merge accepts more than one - that is "
+                f"CE0709, which mx check reports once the unit is written"
+            )
         if kind in TERMINAL:
             continue
         # ⚠️ Inside a loop body, running out of flow is how a pass *ends* -
@@ -368,8 +421,13 @@ def check(model, writes):
         problems.extend(check_names(index, write.document, model.module_names,
                                     write.before, model.names))
 
+    # A nanoflow is the same graph under another `$Type`, and leaving it out
+    # here meant the one check that nothing downstream repeats - every node
+    # reachable, every pointer naming a node of this flow - simply did not run
+    # on 370 documents of a real app. `mx check` reports nothing about an
+    # unreachable tail; this is the only thing that does.
     for write in writes:
-        if write.document.get("$Type") == "Microflows$Microflow":
+        if write.document.get("$Type") in microflows.FLOW_TYPES:
             problems.extend(check_microflow(write.document))
 
     return problems

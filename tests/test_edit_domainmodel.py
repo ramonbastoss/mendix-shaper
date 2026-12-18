@@ -50,11 +50,22 @@ def case(title, fn, expect_error=False):
             print(f"       {message[:300]}")
 
 
-def rule(default):
+def rule(default, roles=("MyModule.Administrator",), xpath=""):
     return doc("DomainModels$AccessRule",
                AllowCreate=False, AllowDelete=False,
+               AllowedModuleRoles=lst(1, list(roles)),
                DefaultMemberAccessRights=default,
-               MemberAccesses=lst(M_DOMAIN), XPathConstraint="")
+               Documentation="",
+               MemberAccesses=lst(M_DOMAIN), XPathConstraint=xpath,
+               XPathConstraintCaption="")
+
+
+def module_security(*names):
+    """Where role names live. A rule names them; it does not hold them."""
+    return doc("Security$ModuleSecurity",
+               ModuleRoles=lst(M_DOMAIN, [
+                   doc("Security$ModuleRole", Description="", Name=name)
+                   for name in names]))
 
 
 def fresh_app():
@@ -66,9 +77,15 @@ def fresh_app():
     MPR = os.path.join(WORKSPACE, "Test.mpr")
 
     module = doc("Projects$ModuleImpl", Name="MyModule")
-    parent = dm.entity("MyEntity", [dm.attribute("Existing", dm.a_string())],
-                       x=100, y=100,
-                       access_rules=[rule("ReadWrite"), rule("ReadOnly")])
+    # Two rules, and the second names BOTH roles - which is the shape the
+    # access-rule ops exist to split: one rule shared by a role that should
+    # see everything and a role that should see its own rows only.
+    parent = dm.entity(
+        "MyEntity", [dm.attribute("Existing", dm.a_string())],
+        x=100, y=100,
+        access_rules=[rule("ReadWrite"),
+                      rule("ReadOnly", roles=("MyModule.Administrator",
+                                              "MyModule.Reviewer"))])
     child = dm.entity("MyOtherEntity", [], x=100, y=400,
                       access_rules=[rule("ReadWrite")])
     third = dm.entity("MyThirdEntity", [], x=400, y=400,
@@ -108,9 +125,11 @@ def fresh_app():
             "CREATE TABLE Unit(UnitID BLOB NOT NULL, ContainerID BLOB, "
             "ContainmentName TEXT, TreeConflict LONG, ContentsHash TEXT, "
             "ContentsConflicts TEXT, PRIMARY KEY(UnitID))")
+        security = module_security("Administrator", "Reviewer")
         for document, container, containment in (
                 (module, None, ""),
                 (domain, module["$ID"], "DomainModel"),
+                (security, module["$ID"], "ModuleSecurity"),
                 (other_module, None, ""),
                 (other_domain, other_module["$ID"], "DomainModel")):
             blob = storage.encode(document)
@@ -409,6 +428,242 @@ def not_an_object():
 
 
 case("an operation that is not an object is refused", not_an_object)
+
+
+# -- access rules --------------------------------------------------------------
+#
+# The op exists for one shape: a rule shared by a role that should see
+# everything and a role that should see its own rows only, which gives the
+# narrow role the wide one's reach and reports nothing anywhere. Splitting it
+# is two ops in one call - narrow the old rule, add a new one for the role
+# that was taken out - and the half that is easy to get wrong is the member
+# list, which is why it is copied rather than computed.
+
+
+def read_entity(name):
+    document, _ = storage.read_unit(MPR, DOMAIN_ID)
+    return dm.find_entity(document, name)
+
+
+def splits_a_shared_rule():
+    fresh_app()
+    plan = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"role": "MyModule.Reviewer"},
+         "roles": ["MyModule.Administrator"]},
+        # by index, NOT by role: the op before it just took Reviewer out, and
+        # the ops of one call are applied in order against the result of the
+        # one before - so a selector naming that role would now match nothing
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 1},
+         "xpath": "[Owner = '[%CurrentUser%]']", "allow_delete": True},
+    ])
+    assert plan["success"] is True, plan
+    written = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"role": "MyModule.Reviewer"},
+         "roles": ["MyModule.Administrator"]},
+        # by index, NOT by role: the op before it just took Reviewer out, and
+        # the ops of one call are applied in order against the result of the
+        # one before - so a selector naming that role would now match nothing
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 1},
+         "xpath": "[Owner = '[%CurrentUser%]']", "allow_delete": True},
+    ], dry_run=False, expect_state=plan["state"])
+    assert written["success"] is True, written
+
+    rules = objects(read_entity("MyEntity")["AccessRules"])
+    assert len(rules) == 3, len(rules)
+    narrow = [r for r in rules if dm.rule_roles(r) == ["MyModule.Reviewer"]]
+    assert len(narrow) == 1, [dm.rule_roles(r) for r in rules]
+    assert narrow[0]["XPathConstraint"] == "[Owner = '[%CurrentUser%]']"
+    assert narrow[0]["AllowDelete"] is True, narrow[0]
+    # the ops are applied in order, so the second selector sees the first's
+    # result: the rule it copies from is the one that still had Reviewer
+    assert all("MyModule.Reviewer" not in dm.rule_roles(r)
+               for r in rules if r is not narrow[0]), \
+        [dm.rule_roles(r) for r in rules]
+
+
+case("a shared rule is split into a wide one and a narrow one, in one write",
+     splits_a_shared_rule)
+
+
+def copies_the_member_list():
+    """1,140 of 1,140 entities: every rule lists the same members."""
+    fresh_app()
+    # rule #0 is the one carrying a member: the fixture appends to
+    # AccessRules[1], and AccessRules[0] is the list marker
+    source = objects(read_entity("MyEntity")["AccessRules"])[0]
+    expected = [(m.get("Attribute"), m.get("Association"),
+                 m.get("AccessRights"))
+                for m in objects(source["MemberAccesses"])]
+    assert expected, "the fixture's second rule carries a member"
+
+    plan = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0}}])
+    assert plan["success"] is True, plan
+    written = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0}}],
+        dry_run=False, expect_state=plan["state"])
+    assert written["success"] is True, written
+
+    added = objects(read_entity("MyEntity")["AccessRules"])[-1]
+    got = [(m.get("Attribute"), m.get("Association"), m.get("AccessRights"))
+           for m in objects(added["MemberAccesses"])]
+    assert got == expected, (got, expected)
+
+
+case("the new rule carries the member list of the sibling it names, rights "
+     "and order included", copies_the_member_list)
+
+
+def overrides_the_rights():
+    fresh_app()
+    plan = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0},
+         "rights": "None"}])
+    assert plan["success"] is True, plan
+    written = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0},
+         "rights": "None"}], dry_run=False, expect_state=plan["state"])
+    assert written["success"] is True, written
+    added = objects(read_entity("MyEntity")["AccessRules"])[-1]
+    rights = {m.get("AccessRights") for m in objects(added["MemberAccesses"])}
+    assert rights == {"None"}, rights
+
+
+case("'rights' sets every copied member at once", overrides_the_rights)
+
+
+def refuses_an_ambiguous_rule():
+    """One role in several rules of one entity is the normal case."""
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"role": "MyModule.Administrator"}, "xpath": "[x]"}])
+    assert result["success"] is False, result
+    assert "2 access rules" in result["error"], result
+    assert "index" in result["error"], result
+
+
+case("a role that sits in two rules of one entity is an ambiguous selector, "
+     "and the refusal says how to break the tie", refuses_an_ambiguous_rule)
+
+
+def refuses_a_selector_that_matches_nothing():
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"role": "MyModule.NoSuchRole"}, "xpath": "[x]"}])
+    assert result["success"] is False, result
+    assert "No access rule" in result["error"], result
+
+
+case("a selector that matches no rule lists the ones there are",
+     refuses_a_selector_that_matches_nothing)
+
+
+def refuses_an_entity_with_no_rule():
+    """No sibling means no measured member list, and no guessing at one."""
+    fresh_app()
+    document, _ = storage.read_unit(MPR, DOMAIN_ID)
+    entity = dm.find_entity(document, "MyThirdEntity")
+    entity["AccessRules"] = lst(M_DOMAIN)
+    storage.write_unit(MPR, DOMAIN_ID, document)
+
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyThirdEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0}}])
+    assert result["success"] is False, result
+    assert "no access rule to take a member list from" in result["error"], \
+        result
+
+
+case("an entity with no rule at all is refused rather than given an empty one",
+     refuses_an_entity_with_no_rule)
+
+
+def refuses_a_role_that_does_not_exist():
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.NoSuchRole"], "members_from": {"index": 0}}])
+    assert result["success"] is False, result
+    assert "not a module role" in result["error"], result
+
+
+case("a rule for a role this app does not declare is refused",
+     refuses_a_role_that_does_not_exist)
+
+
+def refuses_a_rule_with_no_role():
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"index": 0}, "roles": []}])
+    assert result["success"] is False, result
+
+
+case("emptying a rule's roles is refused - that is a deletion, not a rule",
+     refuses_a_rule_with_no_role)
+
+
+def an_empty_xpath_removes_the_constraint():
+    fresh_app()
+    plan = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"index": 0}, "xpath": "[a]"}])
+    assert plan["success"] is True, plan
+    assert "'' -> '[a]'" in " ".join(plan["changes"]), plan["changes"]
+
+    cleared = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity",
+         "where": {"index": 0}, "xpath": ""}])
+    assert cleared["success"] is True, cleared
+
+
+case("an empty xpath is a value - removing the constraint - and not a "
+     "missing argument", an_empty_xpath_removes_the_constraint)
+
+
+def an_edit_that_changes_nothing():
+    fresh_app()
+    result = apply_operations(MPR, "MyModule", [
+        {"op": "edit_access_rule", "entity": "MyEntity", "where": {"index": 0}}])
+    assert result["success"] is False, result
+    assert "changes nothing" in result["error"], result
+
+
+case("an edit with no field named is refused rather than reported as done",
+     an_edit_that_changes_nothing)
+
+
+def adding_a_rule_keeps_the_member_count_consistent():
+    """Adding a rule adds no member, so it cannot create the CE0066 state."""
+    fresh_app()
+    before = [len(objects(r["MemberAccesses"]))
+              for r in objects(read_entity("MyEntity")["AccessRules"])]
+    plan = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0}}])
+    assert plan["success"] is True, plan
+    written = apply_operations(MPR, "MyModule", [
+        {"op": "add_access_rule", "entity": "MyEntity",
+         "roles": ["MyModule.Reviewer"], "members_from": {"index": 0}}],
+        dry_run=False, expect_state=plan["state"])
+    assert written["success"] is True, written
+    after = [len(objects(r["MemberAccesses"]))
+             for r in objects(read_entity("MyEntity")["AccessRules"])]
+    assert after == before + [before[0]], (before, after)
+
+
+case("every rule of the entity still lists the same members afterwards",
+     adding_a_rule_keeps_the_member_count_consistent)
 
 
 if WORKSPACE:
