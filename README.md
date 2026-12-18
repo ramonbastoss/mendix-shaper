@@ -84,6 +84,7 @@ above it:
 | `engine/model.py` | every unit at once: containment, which module a document lives in, and whether a qualified name points at anything. |
 | `engine/rename.py` | the first operation built on all three. |
 | `engine/associations.py` | moving one end of an association, with the storage identity and the access rules that travel with it. |
+| `engine/microflows.py` | building a microflow's steps and graph, and editing one that already exists — including how a node with no name is pointed at. |
 
 An operation is a **function from one decoded document to another**, and
 `storage` is the only thing that touches disk. That is what makes a dry run
@@ -145,6 +146,23 @@ stops — there is no force flag. Both questions have an answer that cannot be
 undone, so they go back to the user. See
 [`docs/controlling-studio-pro.md`](docs/controlling-studio-pro.md).
 
+**Then run it.** `tool_run_app` and `tool_stop_app` are the one pair here that
+needs Studio Pro *open* rather than closed — they invoke its own
+`Run > Run Locally` and `Run > Stop` — so the order around a write is close,
+write, reopen, run. The menu item is invoked rather than the `F5` key sent: a
+keystroke needs a focused window, which means taking the keyboard from whoever
+is at the machine, and `InvokePattern` does not.
+
+Neither of them decides anything by looking at the screen. A local run is the
+IDE building a deployment directory and handing off to a separate JVM, so what
+says the app is up is a process holding that directory and a socket serving
+HTML — `tool_run_app` returns the `url` it answered on, which is what an E2E
+run needs. Two measurements shape it: both of the ports a run opens answer
+`200`, so the content type is what tells the app from the m2ee admin socket;
+and two of the windows a run puts up carry nothing anyone can answer, so they
+are not reported as questions. See
+[`docs/running-the-app-locally.md`](docs/running-the-app-locally.md).
+
 ## What it does today
 
 | tool | |
@@ -152,15 +170,51 @@ undone, so they go back to the user. See
 | `tool_list_projects` | the working copies configured on this machine |
 | `tool_close_app` | close the Studio Pro instance holding a model, or report the dialog stopping it |
 | `tool_open_app` | open a model and wait for it to load, refusing if something already has it open |
+| `tool_run_app` | run the app locally through the IDE holding it, and wait on the runtime until it answers |
+| `tool_stop_app` | stop that run through the same menu, and wait until the runtime process is gone |
+| `tool_create_branch` | create a branch line on the Team Server, off another one's head or an older revision of it |
+| `tool_download_branch` | put a branch of the Team Server on disk as a new working copy, and check that it is one |
 | `tool_validate_model` | loader canary + consistency check, with the delta against a saved baseline |
+| `tool_edit_domainmodel` | ops against one module's domain model: add an attribute, move an association's end, add or narrow an access rule |
+| `tool_edit_microflow` | ops against one microflow **or nanoflow**: set an expression, an XPath, a return value, the allowed roles or the return type, splice steps into the graph |
+| `tool_edit_document` | ops against one constant, enumeration, JSON structure, or a published REST service's authentication — what a call can say in full, with no node to point at, so no op takes a selector. The kind is read off the document, not passed in |
+| `tool_create_document` | folders, JSON structures, mappings, a published REST service, a constant, and a microflow built and filled in one call, from one description |
 
-**No editing tool is registered yet**, and that is deliberate rather than
-unfinished: the write primitive is proven, the shape of the editing surface is
-not. The four above do not edit a model — they report on one, check one, or
-move the IDE out of the way of one — which is why they can exist while the
-question stays open. Deciding what gets exposed — and how narrow each tool's reach should be —
-is the open question in `BACKLOG.md`. It is a question about `tools/` only,
-which is why the engine does not have to wait for it.
+`tool_create_branch` and `tool_download_branch` are the two tools here that
+touch version control, and the line they sit on is narrow on purpose. Studio
+Pro attaches a note to each commit under `refs/notes/mx_metadata`, which is
+where the IDE's change list and the build service's package both come from — so
+a commit made outside the IDE shows nothing in history and does not build. **A
+checkout writes no commit**, and neither does a branch ref pointing at a commit
+that already carries one, so plain git may do both; the result is a sequence of
+commands with exit codes instead of a chain of dialogs selected by English
+control names. `commit` and `pull` do write a commit and stay behind the IDE;
+see [`docs/creating-a-branch-line.md`](docs/creating-a-branch-line.md),
+[`docs/downloading-a-working-copy.md`](docs/downloading-a-working-copy.md) and
+[`docs/driving-studio-pro.md`](docs/driving-studio-pro.md).
+
+They are two tools rather than one on purpose. Creating a branch and then
+cloning a repository into a folder is one call with two failures to report, and
+no honest way to report the second: the branch would exist and the reply would
+be about a checkout that does not.
+
+The three editing tools are **scoped to one document type each, and carry a
+list of ops** — not one tool per kind of edit, and not one generic writer. The
+reasoning is kept at length in `BACKLOG.md`, because the shape of the tools is
+the shape of the risk and a tool name does not carry a reason. The short form:
+a tool scoped to one document performs exactly one `write_unit`, so it is
+all-or-nothing by construction and there is no partial state to design around.
+
+All three are **dry by default**. The first call writes nothing and hands back
+one readable line per edit — which is the only reviewable diff a BSON unit has,
+since `git diff` says `Bin 16361 -> 16307 bytes` and stops there — plus a
+fingerprint of what it read. Applying is calling again with that fingerprint,
+which refuses the write if the unit moved in between. Studio Pro saving in the
+meantime is the ordinary way that happens.
+
+An op is only added once somebody has **measured what Studio Pro writes for
+it**. That is the gate on the whole surface: this server writes behind the IDE
+rather than through it, so it can only enumerate what it has read back.
 
 An absolute error count means nothing on its own. `tool_validate_model` stores a
 baseline per project so that a run after a write reports *what the write did*
@@ -207,7 +261,28 @@ Pro (1,283 leaves reproduced, no divergence), against an `mx check` baseline
 (0 errors, exit 0), and against every `ContentsHash` in the `.mpr`. What it
 taught is in [`docs/renaming-across-the-model.md`](docs/renaming-across-the-model.md).
 
-The tool surface on top of all of it is still not built, and still on purpose.
+The tool surface is now three editing tools of the intended seven, and the
+op vocabulary inside them is the part that is early — each op held up until
+somebody measured the shape it writes. `BACKLOG.md` lists the rest by name, so
+asking for one gets an answer rather than "unknown op".
+
+The microflow tool is the one that has grown most, and what it keeps teaching
+is that **a microflow is a graph of unnamed things**. Three of its nine ops
+exist because of that and not because of the edits they make: a node is named
+by a selector rather than by a step number, a selector takes `after` — a
+selector inside a selector — because a merge carries four keys and none of
+them is a name, and a step is *moved* rather than deleted and rebuilt because
+rebuilding means re-authoring an action, and a real app's flows hold 29 kinds
+of action against the 13 this server can write.
+
+The other thing it keeps teaching is that a check which passes is not a check
+that covered the case. `verify.check_microflow` asked whether a graph hung
+together, and a splice that joined two branch ends onto one node hangs together
+perfectly — it is `CE0709`, and `mx check` only said so after the write.
+Measured afterwards over two working copies: **only an `ExclusiveMerge` takes
+more than one flow arriving**, 1,354 and 1,330 of them, against a single
+`ContinueEvent` and nothing else in either app. That is now refused before the
+write, and `insert_steps` builds the merge instead of producing the error.
 
 ## License
 

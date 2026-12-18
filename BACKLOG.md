@@ -109,9 +109,46 @@ So the surface has a fault line, and it is physical rather than taxonomic:
 | | scope | atomicity |
 |---|---|---|
 | `tool_edit_domain_model` | one unit | free |
-| `tool_edit_page`, `tool_edit_microflow` (later) | one unit | free |
+| `tool_edit_microflow` | one unit | free |
+| `tool_edit_page` | one unit | free |
 | `tool_rename_model_element` | N units | needs the dry pass over the whole plan |
 | `tool_move_unit` | one `.mpr` row | free |
+
+`tool_edit_microflow` is built. It cost one thing the table above did not
+predict, and it is worth recording because `tool_edit_page` will pay it again:
+**a microflow node has no name.** An entity carries the name a person uses for
+it, so `entity: "MyEntity"` is an argument a reviewer can read; a
+`RetrieveAction` carries a `$ID` of sixteen raw bytes and a `Caption` Studio
+Pro generates. So that tool needed a third thing the domain-model one did not -
+a way to say *which node* - and it is a selector resolved against the document
+and refused on none or several. The reasoning, including why the step number
+the mapper prints was rejected despite being the nicest thing to write, is at
+the head of `engine/microflows.py`'s editing half. A page's widget tree has the
+same property and will want the same answer.
+
+`tool_edit_page` is built, and **that prediction came half true, which is the
+part worth recording.** At the level the table meant, it came out false: a
+widget *has* a name, Studio Pro keeps it unique in the form, and all 2,685
+custom widgets of one real app carry one - so `{"name": "comboAxis"}` is an
+address a reviewer reads, and none of the microflow machinery was needed again.
+
+The nameless node had moved one level down, inside the widget. A pluggable
+widget's **event** is an entry in a property list whose meaning lives in the
+widget's definition, outside the model, and the three obvious addresses all
+fail against measurement: the event has no name in the unit; `TypePointer`
+identifies the occurrence and not the kind (58,538 properties, 58,538 distinct
+pointers); and "the property with an action" names dozens, because an unset
+event still holds a `Forms$NoAction` - 58,263 of them against 275 real calls.
+What is unique is **the call already there**: of the 123 widgets calling a
+nanoflow, 123 had exactly one property calling any given target. So the op
+names an event by what it calls today, and refuses - listing what *is* called -
+when the model is not what the caller believed. The reasoning is at
+`engine.pages.repoint_action`.
+
+⚠️ Building it also found that `engine/pages.py` could not see a pluggable
+widget at all: `widget_word` read only the `Forms$` prefix, so `select` on a
+page full of comboboxes answered "the form holds: " with an empty list. The
+module had never been wired to a tool, so nothing had exercised it.
 
 ### Ops exist only where batching is real
 
@@ -135,7 +172,12 @@ offer the detail only if asked.
 
 Four tools and four ops, in the order they should be built. The three tools at
 the bottom of the earlier table plus the four environment tools already
-registered gives a surface of **seven**, which is the intended steady state.
+registered gives a surface of **seven**, which is the intended steady state for
+*editing the model*. `tool_download_branch` and `tool_create_branch` are an
+eighth and a ninth and do not count against it: one puts a working copy on disk
+and the other writes a ref on a server, and neither writes a unit — which is
+the same reason `tool_open_app` and `tool_close_app` could be registered while
+this whole section was still an open question.
 That is small on purpose: a product whose writes go through Studio Pro can
 enumerate the metamodel, because the IDE refuses a malformed call. This one
 writes behind the IDE, so it can only enumerate what it has measured.
@@ -149,7 +191,7 @@ writes behind the IDE, so it can only enumerate what it has measured.
 | 5 | op `set_attribute_type` | op | `changing-an-attribute.md` - measured, including what a name rewrite cannot reach |
 | 6 | op `create_entity` | op | **nothing yet. Needs a capture first.** |
 | 7 | `tool_move_unit` | tool | `moving-a-unit.md`, `storage.move_unit`, 12 tests |
-| 8 | op `set_access_rules` | op | **nothing yet. Needs a capture first.** |
+| 8 | ops `add_access_rule` / `edit_access_rule` | op | `access-rules.md` — built 2026-12-10. The capture that unblocked it is the member-set invariant: every rule of an entity lists the same members, 1,140 of 1,140, so a new rule copies a sibling's list instead of walking an inheritance chain that leaves the module |
 
 The order is not value order. 1-3 prove the tool shape on the two ops that
 already have both engine and capture; writing a new op before the shape is
@@ -166,6 +208,198 @@ shape of the surface is better proven on the operation with the simplest
 failure story, and because a half-applied rename is the worst failure in the
 list.
 
+`tool_edit_microflow` was then built ahead of items 4-8, on request. Its four
+ops are `set_expression`, `set_xpath`, `set_return` and `insert_steps`, and
+they are in that order for the reason the table's own first rule gives: the
+three value edits change a string already in the document and create nothing,
+so they are the group *start with value edits, not structure* selects, applied
+within one tool rather than across the surface.
+
+Two more value edits joined them on 2026-12-10 - `set_allowed_roles` and
+`set_return_type` - by the same rule: each is one key on the root and neither
+creates an object. The same day the tool stopped being microflow-only. **A
+nanoflow is the same document under another `$Type`**, so a second tool would
+have been the same code twice with the same ops; the name alone picks either,
+measured safe because no module of either app holds a microflow and a nanoflow
+of one name. What that cost is one thing, and it is invisible: every action
+carries an `ErrorHandlingType` decided by the kind of flow, and
+`docs/microflows-and-nanoflows.md` has the counts. It is corrected on the one
+path every node takes rather than in each builder, because a builder that
+forgot it would write a value the app has never written and nothing anywhere
+would say so.
+
+Three more joined on 2026-12-16, and the three together are one finding rather
+than three features: **a microflow node has no name, and the thing that has
+least name of all is the node that matters most.**
+
+`set_result_variable` is a value edit by the same rule as the two above - two
+keys on an action, nothing created - and it is what `set_return_type` was
+missing. Turning a void sub-flow into one that answers `true` or `false` only
+pays off if the caller reads the answer, and the caller already holds its call
+node; inserting a second call runs the thing twice, which in the edit this came
+from would have uploaded the same file again. It refuses a callee declared
+`void`, and `docs/microflows-and-nanoflows.md` carries both halves of why:
+rare and silent for three kinds of call, and the normal state for the fourth.
+
+`move_step` was built and **`delete_step` was deliberately not**, which is a
+decision worth keeping rather than a gap. Rebuilding a step means re-authoring
+its action; this server authors 13 kinds and a real app's flows hold 29, so
+delete-then-insert cannot restore 16 of them at all and asks the caller to
+retype the other 13. A move writes no object and removes none - three sequence
+flows change where they point - so every `$ID` survives and
+`verify.check_microflow` can prove the graph is whole afterwards. After a
+delete there is nothing left to compare against.
+
+`remove_change_member` is the one op here that **removes an object**, and it
+was built without reopening `delete_step` because the objection above is about
+what is left to compare against - and for an item there is plenty. Measured
+over two real apps: nothing anywhere points at a `ChangeActionItem`'s `$ID`
+(zero hits, every leaf of every unit), no sequence flow moves, the item's six
+keys are identical in all 6,293 and 6,203 of them, and the item removed comes
+back whole in the answer. A change left assigning nothing is a shape the IDE
+writes - 44 and 51 of them - so emptying one is reported, not refused. The
+measurements are in `docs/microflows-and-nanoflows.md`.
+🔨 **Its opposite, `add_change_member`, is not built**, and is not simply the
+same code backwards: an assignment that is added has a `Value` nobody has
+measured a safe default for, and getting one word of an expression wrong is an
+edit that reports success. `insert_steps` already authors a whole change when
+a whole change is what is wanted.
+
+`merge_branches` and the selector's `after` key are the pair that came out of
+measuring what a junction *is*. Both are below, with the finding that made
+them necessary.
+
+- [ ] **`insert_steps` builds from shapes measured for *building*, not from a
+      capture of Studio Pro *inserting*.** The distinction is real and the
+      honest statement of it is this: every action it splices in -
+      `RetrieveAction`, `CreateChangeAction`, `ExclusiveSplit`,
+      `SequenceFlow` - is a shape read off microflows Studio Pro wrote, and
+      six microflows built from exactly these builders are in production. What
+      nobody has captured is the *diff* Studio Pro produces when it inserts a
+      step into a microflow that already exists: whether it renumbers
+      connection indexes, whether it rewrites the geometry of the whole
+      canvas, whether it touches `StableId`. So the gate - *no capture, no
+      op* - is met for the parts and not for the operation.
+      What stands in for it meanwhile is the graph check:
+      `verify.check_microflow` runs over the result before anything is
+      written, and a splice
+      that leaves a node unreachable or a flow pointing at nothing is refused
+      there. That catches a broken graph and would not catch a sound graph
+      written in a form the IDE would have written differently. Make the
+      insert once by hand and decode both sides, which is what
+      `docs/adding-an-attribute.md` did for the op that has the capture.
+      *2026-12-16: the gap above produced a real bad write, and it is worth
+      recording what the graph check did and did not do. A body spliced in
+      with two open exits joined both onto the node that followed the anchor.
+      Every node was reachable and every pointer named a node of the flow, so
+      the check passed; `mx check` then refused the unit with `CE0709`, after
+      the write. The repair is below, and the check now covers it - but the
+      lesson stands: a graph check asks whether the graph hangs together, and
+      `CE0709` is a graph that hangs together and is still refused.*
+- [ ] **The six ops added on 2026-12-10 have the same gate open as
+      `insert_steps` does, and for the same reason.** `set_allowed_roles`,
+      `set_return_type`, the `call_javascript` and `change_variable` steps,
+      and `add_access_rule` / `edit_access_rule` were each built from a shape
+      **read off units Studio Pro wrote** - see
+      `docs/microflows-and-nanoflows.md` and `docs/access-rules.md`, which
+      carry the counts. What nobody has captured is the *diff* the IDE
+      produces when it performs those edits: whether adding a role rewrites
+      anything else on the flow, whether changing a return type touches
+      `StableId`, whether adding an access rule reorders the list. The parts
+      are measured; the operations are not. Make each once by hand and decode
+      both sides, the way `docs/adding-an-attribute.md` did.
+- [ ] **`set_return_type` cannot edit the callers, and says so instead.** It
+      is the one op in `tool_edit_microflow` whose reach leaves the unit it
+      writes: a caller that captured nothing still captures nothing, and one
+      that captured a value of the old type now captures one of the new. The
+      answer lists the callers (`Model.callers_of`) and points at `mx check`.
+      The version that fixes them is a multi-unit operation, which is the
+      same shape as `rename` and wants the same whole-plan dry pass.
+      *Narrowed on 2026-12-16 without being lifted: `set_result_variable` is
+      now the second half of the edit, so changing a signature and making one
+      caller read it is two calls instead of one impossible thing. It is still
+      two calls, in a fixed order - the void guard reads the callee from disk,
+      so the callee has to be written first - and it is still one caller at a
+      time. What stays missing is the operation that does all of them.*
+- [x] **A node that nothing distinguishes could only be named by its id.**
+      ~~Every selector key describes the node - its variable, its entity, its
+      caption - and some nodes carry none of them.~~ Settled on 2026-12-16
+      with a key that describes the node's *place* instead: `after`, which is
+      a selector inside a selector. It was forced by the merge, which carries
+      four keys of which two are its id and its type, so every merge in a flow
+      looks the same to every other key; the escape hatch was `{"id": ...}`
+      and the mapper deliberately does not print ids. Measured over one real
+      app: 13,033 nodes are not told apart by what they are, and `after`
+      separates 9,903 - 76%. On merges, 1,108 of 1,128, which is 98%. It also
+      answers the case this module's own note had named as needing the id:
+      two commits of one variable differ by what precedes them and by nothing
+      else.
+- [ ] **`merge_branches` repairs `CE0709` and cannot yet produce the merge
+      Studio Pro would have drawn.** The shape is measured - four keys, one
+      flow leaving at `(1, 3)`, 1,444 and 1,404 of them across two apps, and
+      `docs/microflows-and-nanoflows.md` has the table - and the op is built
+      against that. What nobody has captured is the *diff* the IDE produces
+      when **it** inserts a merge: whether it renumbers the connection
+      indexes of the flows it redirects, or only the two it touches. The
+      counts say indexes repeat legally at a merge, so writing them unchanged
+      is defensible rather than proven. Same gate as every op here: make it
+      once by hand and decode both sides.
+- [ ] **`merge_branches` refuses branches that do not already arrive at one
+      node, and that is a real limit and not only a guard.** Joining two
+      branches that run to *different* places has no single answer for where
+      the merge carries on to, so the op refuses and names both destinations.
+      The edit a person means by that - "make these two do the same thing from
+      here" - is a merge plus a decision about which tail survives and what
+      happens to the other, and the second half is a modelling decision rather
+      than an automation step.
+- [ ] **`delete_access_rule` is absent.** Adding a rule and editing one leave
+      the member lists alone, so neither can produce the `CE0066` state;
+      deleting one is the same, but nothing has measured whether the IDE does
+      anything else on the way - and a rule removed is a permission removed,
+      which is the direction where being wrong is expensive. `add` and `edit`
+      cover splitting and narrowing, which is what was asked for.
+- [ ] **`add_access_rule` refuses an entity with no rule at all.** It copies
+      the member list from a sibling, because a rule carries one entry per
+      member of every ancestor and the ancestors are usually in other
+      modules. With no sibling there is nothing to copy and no capture of
+      what the IDE writes for an entity's first rule. 57 and 60 entities of
+      the two apps measured are in that state, so this is not a corner.
+- [ ] **A `DateTime` or a `Decimal` constant cannot be written.** Every
+      constant of both apps measured is `String`, `Boolean` or `Integer` - 58,
+      16 and 21 - and no unit carrying either of the other two has been read
+      back. The `DataTypes$` document for each is the same two-key object
+      measured in a microflow's return type, so building one would very
+      probably be right, and "very probably" is the gate. `set_type` refuses
+      them by name and lists the three.
+- [ ] **`tool_create_document` still cannot create an enumeration, and the
+      reason is no longer the shape.** It is measured and
+      `engine/enumerations.enumeration()` builds a whole one, exercised by
+      `tests/test_edit_document.py` on every case. What stops it is the
+      second vocabulary: an enumeration created with no values has no sibling
+      to read its languages off, so creating one needs `languages` stated -
+      the same refusal `add_value` already gives - and a caption per language
+      per value is a shape this tool's `documents` list does not speak yet.
+      *(The constant half of this item is done: `{"kind": "constant"}` is
+      wired, and `{"kind": "microflow"}` with it.)*
+- [ ] **`reorder_values` and `set_image` are absent from
+      `tool_edit_document`.** Order is what a drop-down shows, so moving a
+      value is a visible edit somebody will want; `add_value` takes `after`,
+      which covers putting a new one in the right place and not fixing an
+      existing order. `Image` is carried by 30 of 1,358 values and always
+      names an image document of a marketplace module - no capture of what
+      the IDE writes when that is set from nothing.
+- [ ] **Nothing has captured what Studio Pro writes when *it* adds an
+      enumeration value or reshapes a JSON structure.** The value this server
+      writes was compared against the one the IDE wrote beside it - same key
+      order, same marker, same caption shape, `mx check` 0 errors - which is
+      a comparison of the *result*. If the IDE also touches something outside
+      the unit when it does this, that comparison would not show it.
+- [ ] **`insert_loop` is absent on purpose.** A loop's body nodes are nested
+      in its `ObjectCollection` while the flows joining them stay flat on the
+      root - the two halves disagreeing is a model that loads and draws
+      wrongly - and the geometry inside the loop frame has not been measured
+      at all. Splicing a loop into an existing microflow needs both, so the
+      op refuses by name rather than guessing.
 - [ ] **An edit to a generalisation is an edit to every heir, and the heirs
       are usually elsewhere.** Found on 2026-12-03 by the first real run: a
       write that satisfied every guard in the engine produced `CE0066` anyway,
@@ -266,8 +500,59 @@ that dialog cancels. Clicking `Yes` on *"Do you want to save the changes to ..."
 is not.
 
 Built so far: `engine/studio_pro_ui.py` (primitives, `resolve_instance`,
-`check_language`) and `engine/branch_lines.py`
-(`create_branch_line`, `check_download_path`). No tool is registered for either.
+`check_language`) and `engine/branch_lines.py` (`create_branch_line`). No tool
+is registered for either — and since 2026-12-09 the operation
+`create_branch_line` performs has a tool of its own on the git route, so this
+module is now a second way to do something already done rather than the only
+way to do it.
+
+**The scope of this section narrowed on 2026-12-07, and the narrowing is the
+useful part.** The argument above justifies driving the IDE *for operations that
+write a commit*. It was being applied to version control as a whole, which is
+one step too far: a **checkout writes no commit**, and neither does a branch ref
+pointing at a commit that already carries a note. Those two can be done with
+plain git — which means exit codes, and a sequence testable against throwaway
+repositories rather than a dialog chain whose confirming click has still never
+run.
+
+So `engine/working_copies.py` and `tool_download_branch` exist, on the git
+route, with `docs/downloading-a-working-copy.md` for the measurements. What
+stays here is what genuinely needs the note: `commit` and `pull`.
+
+**The other half of that narrowing was collected on 2026-12-09:**
+`engine/team_server.py` and `tool_create_branch` create a branch line with
+plain git, with `docs/creating-a-branch-line.md` for the measurements.
+`engine/branch_lines.py` is not deleted and not registered — it is the IDE
+route to the same operation, and the items below about it still stand, because
+one of them is the reason the git route was preferred.
+
+🔑 **The finding that made it worth building rather than scripting:** the
+obvious command, `git push origin <sha>:refs/heads/<name>`, **succeeds on a
+name that is already taken** — it fast-forwards somebody else's branch line and
+exits zero. Checking the name first does not close it, because that is a check
+in one process and a write in another. `--force-with-lease=refs/heads/<name>:`
+with an empty expected value asserts the ref does not exist, at the server, at
+the moment of the write. And the same lease under `--dry-run` makes the
+rehearsal exercise the real refusal rather than predict it.
+
+- [x] **Decide whether any of this becomes a tool.** ~~It is engine-only today,
+      deliberately.~~ Split by the line above. The checkout half is a tool, and
+      so is creating a branch line. The commit half is not, and the surface
+      question for it is still open — a tool that commits is a tool that writes
+      a revision somebody else pulls.
+
+- [ ] **`tool_create_branch` has never been run against a real Team Server.**
+      Every case is exercised against bare repositories this repo built,
+      including the note ref and the fast-forward hazard, and the handshake is
+      real. What has not happened once is creating a branch line on an actual
+      Team Server and opening the Branch Line Manager to see it listed the way
+      a branch created by the IDE is. Until that is done, "a branch line is a
+      git branch" is this repo's reasoning and not its measurement.
+- [ ] **A server-side `update` hook would pass the rehearsal and fail the
+      apply.** `git push --dry-run` negotiates and stops before sending, so a
+      hook never runs. The tool says so rather than implying the rehearsal
+      covers it. Nothing can be done about it from this side; it is a ceiling
+      to know about, and the real-server run above is what would reveal one.
 
 - [ ] **The confirming click has never been exercised.** `create_branch_line`
       runs end to end up to `OK` and `dry_run=True` stops there, verified. Every
@@ -282,23 +567,34 @@ Built so far: `engine/studio_pro_ui.py` (primitives, `resolve_instance`,
       two-screen wizard whose first screen came up with an **empty** app list
       until refreshed, so the prompt after a create is probably a different
       dialog and has to be captured on its own.
-- [ ] **No `tests/test_branch_lines.py`.** `check_download_path` and
-      `_ps_string` are pure and cover the interesting cases — path budget,
-      non-ASCII, reserved characters, quote escaping — and need no IDE.
-      `_sequence` can at least be parse-checked: feeding the generated script to
+- [ ] **No `tests/test_branch_lines.py`.** `check_download_path` moved to
+      `engine/working_copies.py` and is covered by `tests/test_working_copies.py`,
+      so what is left here is `_ps_string` (quote escaping) and a parse check:
+      feeding the generated script to
       `[System.Management.Automation.Language.Parser]::ParseFile` catches a
       syntax error that would otherwise only surface mid-dialog. Both were run by
       hand on 2026-11-24 and passed; neither is committed as a test.
+- [ ] **`tool_download_branch` has never been run against a real server.** The
+      sequence is exercised end to end against synthetic repositories, and the
+      plan half has been run against a real app and remote — but the clone,
+      checkout and config replication have only run on repositories this repo
+      built. Run it once for real, open the result in Studio Pro, and confirm
+      the Branch Line Manager names the server's default branch as the main
+      line. Until then the `origin/HEAD` check is proven against git and not
+      against the dialog it exists for.
 - [ ] **Every selector is an English control name and nothing can be done about
       it.** No control in these dialogs carries an `AutomationId`.
       `check_language` turns the resulting "element not found" into a diagnosis,
       which is mitigation, not a fix. If Studio Pro ever exposes ids, replace the
       name matching; until then this is a known ceiling, not a bug to chase.
-- [ ] **Decide whether any of this becomes a tool.** It is engine-only today,
-      deliberately — the same freeze that applies to editing applies here, and
-      the surface question is harder for an operation that reaches a server than
-      for one that writes a file. A tool that creates a branch line is a tool
-      that writes to the Team Server on a caller's initiative.
+- [x] **Decide whether any of this becomes a tool.** ~~It is engine-only today,
+      deliberately.~~ Answered on 2026-12-09, and not in this module's favour:
+      creating a branch line **is** a tool, and it reaches the server through
+      git rather than through this dialog chain. The concern that made the
+      question hard — a tool that writes to the Team Server on a caller's
+      initiative — is met by the lease and the two-step rehearsal, neither of
+      which this route can offer. What stays unregistered here is unregistered
+      because nothing needs it, not because the question is still open.
 - [ ] **`commit` and `pull` are the operations that motivated this, and neither
       is built.** The chain is measured (`Version Control > Commit` and
       `> Pull`, both `Invoke`-able, with `Push (0 commit(s)).` reporting its own
