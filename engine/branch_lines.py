@@ -43,101 +43,17 @@ Three things in that chain do work this module would otherwise have to redo:
   caught before `OK` instead of after.
 """
 
-import os
-import re
-import unicodedata
-
 from engine import studio_pro_ui as ui
 
-# Windows resolves most paths against a 260-character limit, and a Mendix working
-# copy is deep. Measured on a real checkout on 2026-11-24: the longest path
-# inside it ran 182 characters past the working copy root, inside the
-# `node_modules` tree that a JavaScript dependency brings along
-# (`javascriptsource/<lib>/actions/node_modules/...`). That is not the model and
-# nothing in Studio Pro controls it - it arrives with the dependency.
+# The path budget belongs to the working copy, not to the branch line, so it
+# lives with the module that materialises one. Re-exported here because this
+# module's own callers check a download path before driving the dialog.
 #
-# So the usable budget for the root is what is left of MAX_PATH after that, and
-# the headroom is thinner than it looks: a root like
-# `C:\Users\<name>\Mendix\<AppName>-<Branch>` already spends about 50 of it.
-MAX_PATH = 260
-MEASURED_DEEPEST_RELATIVE = 182
-ROOT_BUDGET = MAX_PATH - MEASURED_DEEPEST_RELATIVE  # 78
-
-# Comfortable rather than merely legal. A root at the hard budget leaves exactly
-# zero for a dependency deeper than the one measured, and `npm install` inside
-# `javascriptsource` is how that happens.
-ROOT_COMFORTABLE = 60
-
-
-def check_download_path(path: str) -> dict:
-    """Whether a folder is safe to download a working copy into.
-
-    Two separate problems, and they fail differently, which is why both are
-    checked here rather than left to the IDE to complain about:
-
-    **Length.** Nothing refuses a long root. The checkout succeeds, and then a
-    tool that walks the tree - a build, an `npm install`, a `git` operation on a
-    deep file - fails on one file with a path error that names that file and not
-    the root that caused it.
-
-    **Characters outside ASCII.** The model is fine with them; the toolchain
-    around it is where they bite, because a Mendix working copy is also a Java
-    source tree, a node project and a git repository, each with its own idea of
-    the filesystem encoding. Accented characters in a working copy *path* have
-    not been measured here, so this refuses them as a conservative rule rather
-    than reporting a measurement - but the same class of problem has been seen
-    inside this stack, where a bullet character came back as an inverted question
-    mark after a round trip through a mis-declared charset.
-
-    Returns `ok`, `warn` or `refuse` with the reason, and never touches the disk.
-    """
-    path = os.path.abspath(path)
-    problems, warnings = [], []
-
-    non_ascii = sorted({c for c in path if ord(c) > 127})
-    if non_ascii:
-        shown = ", ".join(f"{c!r} ({unicodedata.name(c, 'unnamed')})"
-                          for c in non_ascii[:5])
-        problems.append(
-            f"The path contains characters outside ASCII: {shown}. A working "
-            "copy is a Java source tree and a node project as well as a model, "
-            "and those toolchains do not agree on the filesystem encoding."
-        )
-
-    # Reserved on Windows regardless of what created them.
-    illegal = sorted(set(re.findall(r'[<>:"|?*]', path[2:])))
-    if illegal:
-        problems.append(
-            f"The path contains characters Windows reserves: {illegal}."
-        )
-
-    if len(path) > ROOT_BUDGET:
-        problems.append(
-            f"The path is {len(path)} characters. A working copy measured on "
-            f"2026-11-24 carried a file {MEASURED_DEEPEST_RELATIVE} characters "
-            f"below its root, so a root beyond {ROOT_BUDGET} pushes that file "
-            f"past the {MAX_PATH}-character limit. The failure will name that "
-            "file, not this path."
-        )
-    elif len(path) > ROOT_COMFORTABLE:
-        warnings.append(
-            f"The path is {len(path)} characters, within the {ROOT_BUDGET} that "
-            f"fits the deepest file measured but leaving under "
-            f"{ROOT_BUDGET - len(path)} to spare. One dependency deeper than "
-            "that one puts it over."
-        )
-
-    if " " in path:
-        warnings.append(
-            "The path contains a space. Nothing here has measured a failure "
-            "from it, but the build toolchain is a long chain of quoting."
-        )
-
-    if problems:
-        return {"status": "refuse", "path": path, "problems": problems,
-                "warnings": warnings}
-    return {"status": "warn" if warnings else "ok", "path": path,
-            "warnings": warnings}
+# `engine/working_copies.py` is also the other half of this file's subject, and
+# the line between them is worth stating: **a checkout writes no commit**, so it
+# needs no `refs/notes/mx_metadata` note and plain git can do it. `commit` and
+# `pull` do write one, which is why they stay here, behind the IDE.
+from engine.working_copies import check_download_path  # noqa: F401
 
 
 def _ps(value) -> str:

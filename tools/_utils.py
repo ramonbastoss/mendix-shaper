@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import subprocess
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "..", "projects.json")
@@ -45,6 +46,62 @@ def resolve_project(project: str = None) -> tuple[str, dict]:
         available = list(projects.keys())
         raise ValueError(f"Project '{key}' not found. Available: {available}")
     return key, projects[key]
+
+
+def project_key_for(folder_name: str) -> str:
+    """A projects.json key derived from a working copy's folder name.
+
+    Derived rather than asked for, because the caller inventing a key is the
+    caller inventing a second name for a checkout that already has one. Lower
+    case with runs of punctuation collapsed, which is the shape the existing
+    keys already have.
+    """
+    key = re.sub(r"[^a-z0-9]+", "-", folder_name.lower()).strip("-")
+    return key or "working-copy"
+
+
+def project_taken(key: str) -> str:
+    """The `.mpr` an existing entry points at, or `""` if the key is free.
+
+    Separate from `register_project` so that a rehearsal can find the collision
+    without writing anything. A dry run that touches the config to find out
+    whether it could write is not a dry run.
+    """
+    try:
+        config = _load_config()
+    except FileNotFoundError:
+        return ""
+    entry = config.get("projects", {}).get(key)
+    return entry.get("mpr_path", "(no path)") if entry is not None else ""
+
+
+def register_project(key: str, name: str, mpr_path: str, mx_path: str) -> dict:
+    """Add a working copy to projects.json, refusing to overwrite an entry.
+
+    Written whole and replaced atomically: a half-written projects.json takes
+    every tool on this server down at once, and the window for that is the one
+    thing a config writer can actually control. The default is deliberately
+    left alone - which checkout this server reaches for when nobody says is a
+    decision that belongs to the person whose machine it is.
+    """
+    config = _load_config()
+    projects = config.setdefault("projects", {})
+    if key in projects:
+        raise ValueError(
+            f"projects.json already has an entry called {key!r}, pointing at "
+            f"{projects[key].get('mpr_path')}. Nothing was changed: an entry "
+            f"that moves under a tool is how a later call writes to a "
+            f"different app than the one it reported."
+        )
+    projects[key] = {"name": name, "mpr_path": mpr_path, "mx_path": mx_path}
+
+    target = os.path.abspath(_CONFIG_PATH)
+    scratch = target + ".writing"
+    with open(scratch, "w", encoding="utf-8") as f:
+        json.dump(config, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(scratch, target)
+    return {"key": key, **projects[key]}
 
 
 def require_mpr(proj: dict, key: str) -> str:
@@ -111,6 +168,23 @@ def git_text(repo: str, *args) -> str:
     if result.returncode != 0:
         raise RuntimeError(result.stderr.decode(errors="replace").strip())
     return result.stdout.decode(errors="replace")
+
+
+def current_branch(repo: str) -> str:
+    """The branch a working copy is on, or `""` when git cannot say.
+
+    It is what tells two Studio Pro instances apart when neither names its
+    `.mpr` on its command line - the window title carries the branch and never
+    the folder, so `studio_pro_ui.resolve_instance` needs this to disambiguate.
+
+    Returns empty rather than raising on a detached HEAD or a folder that is
+    not a repository: the caller's next step is to say it cannot identify the
+    instance, which is a better answer than an exception from a helper.
+    """
+    try:
+        return git_text(repo, "rev-parse", "--abbrev-ref", "HEAD").strip()
+    except (RuntimeError, OSError, subprocess.SubprocessError):
+        return ""
 
 
 def temp_file(*parts: str) -> str:
