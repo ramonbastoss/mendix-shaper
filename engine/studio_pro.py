@@ -39,12 +39,32 @@ from ctypes import wintypes
 WM_CLOSE = 0x0010
 GW_OWNER = 4
 
-# Studio Pro paints its window before the model is in it, and the title stays
-# at the bare product name until the app has finished loading. So "the window
-# exists" is not "the app is open"; the title changing is. A window still
-# showing this after the timeout means the load never completed - usually
-# because a dialog is sitting on top of it.
-UNLOADED_TITLE = "Mendix Studio Pro"
+# Studio Pro paints its window before the model is in it, and the title keeps
+# the product name until the app has finished loading. So "the window exists"
+# is not "the app is open"; the product name leaving the title is.
+#
+# "Stopped being exactly this string" is not the test, and getting that wrong
+# was measured twice: Studio Pro with no valid Mendix session comes up titled
+# `Mendix Studio Pro - Sign In` and stays there forever, and an equality test
+# reads that as a loaded app and reports success with the model never opened.
+# Every state of the IDE that is not an app keeps the product name at the
+# front and says what it is after it, so the prefix is what separates them.
+PRODUCT_NAME = "Mendix Studio Pro"
+UNLOADED_TITLE = PRODUCT_NAME  # kept: it was the public name of this constant
+
+# A load that is still going shows the bare product name; a load that is
+# *waiting on a person* shows the product name plus what it is waiting for.
+# The suffix is handed back untranslated - the Studio Pro language setting
+# changes it, and a suffix nobody here recognises is still better evidence
+# than a timeout with no explanation.
+SIGN_IN_SUFFIXES = ("Sign In", "Sign in", "Login", "Log In")
+
+# A named state (`- Sign In`) does not resolve on its own, so waiting out the
+# full open timeout on one only delays the question. It is not returned on
+# sight: this grace gives a suffix that is merely passing time to pass. The
+# number is judgement, not measurement - what was measured is the other side,
+# a sign-in title still sitting there after 88 seconds.
+PRODUCT_SUFFIX_GRACE = 30
 
 # Loading measured at 42-57 s. The ceiling is deliberately far above that: an
 # app larger than the one measured, or a cold file cache, pushes it up, and a
@@ -213,6 +233,30 @@ def _same_path(left: str | None, right: str | None) -> bool:
             == os.path.normcase(os.path.abspath(right)))
 
 
+def is_loaded_title(title: str) -> bool:
+    """Whether a main-window title says a model is open in that window.
+
+    The rule is the prefix, not equality with the bare product name: `Mendix
+    Studio Pro - Sign In` is the IDE asking to be logged in, with no app in it,
+    and it never stops being that on its own. A loaded app reads
+    `<AppName> (<branch>, Git)` - the product name is gone entirely.
+    """
+    return bool(title) and not title.startswith(PRODUCT_NAME)
+
+
+def product_suffix(title: str) -> str:
+    """What a still-unloaded window says it is doing, or "" if it says nothing.
+
+    `Mendix Studio Pro - Sign In` -> `Sign In`; the bare product name, a loaded
+    app, or no window at all -> `""`. Separating "waiting on a person" from
+    "still coming up" is the whole value: both are "not open", but only one of
+    them is going to change by waiting.
+    """
+    if not title or is_loaded_title(title):
+        return ""
+    return title[len(PRODUCT_NAME):].strip(" -–—")
+
+
 def instances(mpr_path: str = None) -> list[dict]:
     """Running Studio Pro instances, optionally only those holding `mpr_path`.
 
@@ -242,8 +286,11 @@ def instances(mpr_path: str = None) -> list[dict]:
             "exe": row.get("exe"),
             "mpr": mpr,
             "title": main["title"] if main else "",
-            "loaded": bool(main and main["title"]
-                           and main["title"] != UNLOADED_TITLE),
+            "loaded": is_loaded_title(main["title"] if main else ""),
+            # Empty on a loaded instance. On an unloaded one it is the
+            # difference between an IDE on its start page and an IDE stuck on
+            # a sign-in prompt, which the `loaded: false` alone does not say.
+            "waiting_on": product_suffix(main["title"] if main else ""),
             "dialogs": [w for w in windows if w["is_dialog"]],
         })
     return out
@@ -311,6 +358,47 @@ def studiopro_exe(mx_path: str) -> str:
     return exe
 
 
+def _not_an_app(pid: int, mpr_path: str, title: str, suffix: str,
+                started: float) -> dict:
+    """A window that settled on an IDE state instead of the app.
+
+    Reported as a question rather than as a failure because nothing is broken
+    and nothing should be retried: the IDE is up, it is waiting for a person,
+    and a second launch would only add a second window waiting for the same
+    person.
+    """
+    app = os.path.basename(mpr_path)
+    signing_in = any(s.lower() in suffix.lower() for s in SIGN_IN_SUFFIXES)
+    if signing_in:
+        question = (
+            f"Studio Pro came up asking to sign in, and {app} was never "
+            f"loaded - the window is titled {title!r}. The Mendix session is "
+            "not valid, and no automation can open an app until somebody "
+            "signs in on that window. Nothing was closed. Sign in there, then "
+            "call this again."
+        )
+        reason = "sign_in_required"
+    else:
+        question = (
+            f"Studio Pro settled on {title!r} instead of loading {app}. The "
+            f"window is showing the IDE's own {suffix!r} state, not the app, "
+            "so the model is not open and waiting longer will not change it. "
+            "Nothing was closed. See what that window is asking for."
+        )
+        reason = "not_an_app_window"
+    return {
+        "status": "needs_user_decision",
+        "reason": reason,
+        "pid": pid,
+        "title": title,
+        "waiting_on": suffix,
+        "mpr_path": mpr_path,
+        "loaded": False,
+        "seconds": round(time.monotonic() - started, 1),
+        "question": question,
+    }
+
+
 def open_app(mpr_path: str, mx_path: str,
              timeout: int = DEFAULT_OPEN_TIMEOUT) -> dict:
     """Open a model in Studio Pro and wait until it has actually loaded.
@@ -323,6 +411,14 @@ def open_app(mpr_path: str, mx_path: str,
     **Cancel** - and waits. There is no exit code and no failed launch; a
     caller polling for the title simply never sees one. So the check happens
     before the launch, where it can still be reported as a question.
+
+    The second way this returns without an app is `sign_in_required`. Studio
+    Pro with no valid Mendix session comes up titled `Mendix Studio Pro - Sign
+    In` and stops there, and the test for "loaded" used to be "the title is no
+    longer exactly the product name" - which that title passes. Measured twice,
+    it reported `status: "open"` with the model never opened, which is the one
+    answer worse than an error: every caller that writes to a working copy
+    decides what is safe from this. The test is the product-name prefix now.
     """
     already = instances(mpr_path)
     if already:
@@ -358,6 +454,7 @@ def open_app(mpr_path: str, mx_path: str,
     # The wait watches this one pid through the Win32 API only. Re-running the
     # CIM query every tick would cost a PowerShell process per second for the
     # best part of a minute, to re-learn a command line that cannot change.
+    suffix_since = None
     while time.monotonic() - started < timeout:
         if not _is_alive(process.pid):
             return {
@@ -377,41 +474,69 @@ def open_app(mpr_path: str, mx_path: str,
         # which the timeout below catches, and reports with its text.
         main = next((w for w in _windows_of(process.pid)
                      if not w["is_dialog"]), None)
-        if main and main["title"] and main["title"] != UNLOADED_TITLE:
+        title = main["title"] if main else ""
+        if is_loaded_title(title):
             return {
                 "status": "open",
                 "pid": process.pid,
-                "title": main["title"],
+                "title": title,
                 "mpr_path": mpr_path,
                 "seconds": round(time.monotonic() - started, 1),
             }
+
+        # The window is still the IDE rather than the app. If it has started
+        # naming what it is waiting for, that is a person's job and not a slow
+        # load: `Sign In` was measured still on screen at 88 s, and waiting the
+        # remaining timeout out would only report the same thing later. The
+        # grace below is there so a suffix that is merely passing through does
+        # not become a refusal.
+        suffix = product_suffix(title)
+        if not suffix:
+            suffix_since = None
+        else:
+            suffix_since = suffix_since or time.monotonic()
+            if time.monotonic() - suffix_since >= PRODUCT_SUFFIX_GRACE:
+                return _not_an_app(process.pid, mpr_path, title, suffix,
+                                   started)
         time.sleep(1)
 
     # Out of time with no title. Whatever is on screen now is read and handed
     # over, because after this long it is more likely a question nobody saw
     # than a slow load - and if it is only the progress dialog, its own text
     # says which step it is stuck on.
-    on_screen = [w for w in _windows_of(process.pid) if w["is_dialog"]]
+    windows = _windows_of(process.pid)
+    on_screen = [w for w in windows if w["is_dialog"]]
+    main = next((w for w in windows if not w["is_dialog"]), None)
+    # Carried into both answers below: a caller that only gets "timed out" has
+    # to go and look at the screen to learn anything, and the title is the one
+    # thing already in hand that says which state the IDE settled in.
+    last_title = main["title"] if main else ""
     app = os.path.basename(mpr_path)
     if not on_screen:
         return {
             "status": "needs_user_decision",
             "reason": "open_timed_out",
             "pid": process.pid,
+            "title": last_title,
+            "loaded": False,
             "seconds": round(time.monotonic() - started, 1),
             "question": (
                 f"Studio Pro has been opening {app} for {timeout}s without "
-                "finishing, and there is nothing on screen to explain it. "
-                "Nothing was closed - leave it running, or stop waiting?"
+                f"finishing, its window says {last_title!r}, and there is "
+                "nothing on screen to explain it. Nothing was closed - leave "
+                "it running, or stop waiting?"
             ),
         }
 
     blocked = _dialog_block({"pid": process.pid, "dialogs": on_screen},
                             "open_timed_out", started)
+    blocked["title"] = last_title
+    blocked["loaded"] = False
     said = "\n\n".join(d["text"] for d in blocked["dialogs"] if d["text"])
     blocked["question"] = (
         f"Studio Pro has been opening {app} for {timeout}s without finishing, "
-        f"and nothing was clicked. What is on screen says:\n\n"
+        f"its window says {last_title!r}, and nothing was clicked. What is on "
+        f"screen says:\n\n"
         f"{said or '(no text could be read)'}\n\n"
         "If that is the loader's own progress window it is merely slow; if it "
         "is a question, it needs an answer in the IDE."

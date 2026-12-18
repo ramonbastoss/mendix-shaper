@@ -40,6 +40,38 @@ loaded, the title is the bare product name, `Mendix Studio Pro`. The title
 changing is the only cheap signal that the load finished — and even that is the
 window being usable, not Studio Pro having finished indexing behind it.
 
+### "The title changed" is not "the app loaded" — the product-name prefix is
+
+The obvious reading of the paragraph above is *wait until the title stops being
+`Mendix Studio Pro`*, and it is wrong in the one direction that matters.
+
+**Measured twice: an IDE with no valid Mendix session comes up titled `Mendix
+Studio Pro - Sign In` and stays there** — still on screen 88 s after launch,
+with no app loaded and no `.mpr.lock` created in the working copy. The title is
+not the bare product name, so an equality test calls it loaded and the caller
+is told the app is open. Nothing downstream questions that: `.mpr.lock` absent
+is exactly what a caller about to write to the working copy wants to see.
+
+The two shapes are distinguishable by prefix, not by equality:
+
+| title | state |
+|---|---|
+| `Mendix Studio Pro` | the IDE, loading or on its start page |
+| `Mendix Studio Pro - Sign In` | the IDE, waiting for a person to log in |
+| `MyApp (MyBranch, Git)` | an app, loaded |
+
+**Every state that is not an app keeps the product name at the front and says
+what it is after it.** So the test is `not title.startswith("Mendix Studio
+Pro")`, and the suffix after the product name is worth keeping: it is the
+difference between *still coming up* (which waiting fixes) and *waiting on a
+person* (which it does not). `open_app` returns `needs_user_decision` with
+reason `sign_in_required` rather than waiting out its timeout, after a grace
+period in case a suffix is merely passing through.
+
+⚠️ The suffix is in the IDE's own language, like every other string read off
+these windows. Matching it is for choosing the wording of the question; an
+unrecognised suffix is still reported, with the title, as `not_an_app_window`.
+
 ### Take the IDE from the configured `mx.exe`, not from the file association
 
 `.mpr` files are associated with the Mendix Version Selector, which reads the

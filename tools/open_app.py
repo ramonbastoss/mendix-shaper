@@ -22,4 +22,8 @@ def open_app(project: str = None, timeout: int = None) -> dict:
     except (FileNotFoundError, OSError) as e:
         return {"success": False, "project": key, "error": str(e)}
 
+    # `success` is about the call, not about the app: a sign-in prompt or an
+    # unanswered dialog is a true report of what happened, and the status is
+    # what says whether a model is open. Reading `success` as "it opened" is
+    # the mistake this tool already made once in the engine.
     return {"success": True, "project": key, **result}

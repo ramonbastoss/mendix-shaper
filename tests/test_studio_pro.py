@@ -64,6 +64,48 @@ check("the executable is not mistaken for the model",
       studio_pro._mpr_of(f'"{EXE}" "{MPR}"').endswith("MyApp.mpr"), True)
 
 
+# --- reading the window title ----------------------------------------------
+#
+# This is the other half of identifying an instance, and it failed in the
+# worse direction: `Mendix Studio Pro - Sign In` was read as a loaded app, so
+# the server reported an app open that had never been loaded. The old test was
+# equality with the bare product name; the test is the prefix now.
+
+check("a loaded app is the app's own title",
+      studio_pro.is_loaded_title("MyApp (MyBranch, Git)"), True)
+
+check("the bare product name is not an app",
+      studio_pro.is_loaded_title(studio_pro.PRODUCT_NAME), False)
+
+# The measured regression. Equality passes this; the prefix does not.
+check("the sign-in window is not an app",
+      studio_pro.is_loaded_title("Mendix Studio Pro - Sign In"), False)
+
+check("no window is not an app", studio_pro.is_loaded_title(""), False)
+
+# What the IDE is waiting for, so the caller can say it instead of "timed out".
+check("the sign-in window names what it wants",
+      studio_pro.product_suffix("Mendix Studio Pro - Sign In"), "Sign In")
+
+check("an IDE state nobody anticipated still names itself",
+      studio_pro.product_suffix("Mendix Studio Pro - Something New"),
+      "Something New")
+
+# Both are "not open", and only one of them resolves by waiting - so the bare
+# product name must not look like a question.
+check("the bare product name is waiting for nobody",
+      studio_pro.product_suffix(studio_pro.PRODUCT_NAME), "")
+
+check("a loaded app is waiting for nobody",
+      studio_pro.product_suffix("MyApp (MyBranch, Git)"), "")
+
+# The suffix drives the sign-in wording, matched case-insensitively because
+# the title comes from the IDE's language setting, not from this code.
+check("the sign-in suffix is recognised whatever its case",
+      any(s.lower() in "sign in".lower() for s in studio_pro.SIGN_IN_SUFFIXES),
+      True)
+
+
 # --- comparing two paths ---------------------------------------------------
 
 # Windows paths are case-insensitive, and the command line's casing comes from
